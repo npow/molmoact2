@@ -262,8 +262,8 @@ class DeclaredToolPoses:
         positions, rotations = self._poses(joint_state[None])
         return self._rows(self.state_segments, positions, rotations, joint_state[None, 6])[0]
 
-    def actions(self, rows, joint_state, *, matrix_policy=False):
-        """Joint targets and gripper ``(<= K, 7)`` for the model's rows, solved from the measured joints.
+    def actions(self, rows, joint_state, *, matrix_policy=False, from_measured=True):
+        """Joint targets and gripper ``(<= K, 7)`` for the model's rows, solved from ``joint_state``.
 
         The chunk ends before the first pose out of reach or of the joint step bound; a first row out of
         reach raises ``UnreachableToolPose``. Without a declared gripper the measured aperture is kept.
@@ -287,7 +287,7 @@ class DeclaredToolPoses:
                 canonical[:, 3:9] = decode_rotations(values, segment["encoding"])[:, :2].reshape(-1, 6)
             else:
                 canonical[:, 9] = self._to_robot_aperture(values[:, 0], segment)
-        return self.kinematics.actions(canonical, joint_state, matrix_policy=False)
+        return self.kinematics.actions(canonical, joint_state, matrix_policy=False, from_measured=from_measured)
 
     def committed(self, joint_targets, *, matrix_policy=False):
         """Queued joint commands ``(k, 7)`` as the model's own rows: their tool poses and grippers."""

@@ -100,9 +100,16 @@ class ToolPoseActionsTests(unittest.TestCase):
         end_pos, _ = adapter._pose(data, solved[-1, :6].astype(np.float64))
         self.assertLess(np.linalg.norm(end_pos - interior_row[:3]), 1e-3)
         unrelaxed = HolesawSingleArmActions(**kwargs)
-        unrelaxed.position_accept_norm = None
+        unrelaxed.sub_stop_accept_norm = None
         with self.assertRaises(UnreachableToolPose):
             unrelaxed.actions(home_row[None], home, matrix_policy=True)
+        # Committed suffix handoffs (from_measured=False) keep row 0 within max_step (0.2 rad), not 1.0 rad.
+        far_step = interior.copy()
+        far_step[1] += 0.55
+        far_row = adapter.committed(far_step[None], matrix_policy=True)
+        self.assertEqual(len(adapter.actions(far_row, interior, matrix_policy=True, from_measured=True)), 1)
+        with self.assertRaises(UnreachableToolPose):
+            adapter.actions(far_row, interior, matrix_policy=True, from_measured=False)
 
     def test_recipe_bimanual_holesaw_left_slot_and_committed_handoff(self):
         from types import SimpleNamespace

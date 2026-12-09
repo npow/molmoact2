@@ -51,7 +51,7 @@ BELT_HALF_LEN = 2.60
 
 CASE_CENTER_X = 0.285
 CASE_CENTER_Y = 0.075
-POLICY_CASE_CENTER_Y = 0.025
+POLICY_CASE_CENTER_Y = -0.075
 CASE_BOTTOM_Z = -0.052
 CASE_HALF_X = 0.095
 CASE_HALF_Y = 0.115
@@ -564,12 +564,12 @@ def _apply_policy_rig_cameras(root: ET.Element, *, belt_speed_mps: float) -> Non
     ET.SubElement(
         asset,
         "material",
-        {"name": "matte_floor", "rgba": "0.64 0.62 0.58 1", "specular": "0.02", "shininess": "0.05"},
+        {"name": "matte_floor", "rgba": "0.52 0.51 0.49 1", "specular": "0.01", "shininess": "0.02"},
     )
     ET.SubElement(
         asset,
         "material",
-        {"name": "matte_cardboard", "rgba": "0.72 0.59 0.43 1", "specular": "0.02", "shininess": "0.05"},
+        {"name": "matte_cardboard", "rgba": "0.70 0.57 0.42 1", "specular": "0.01", "shininess": "0.02"},
     )
 
     for site in root.iter("site"):
@@ -586,8 +586,9 @@ def _apply_policy_rig_cameras(root: ET.Element, *, belt_speed_mps: float) -> Non
         elif g.get("name") == "cardboard_box":
             g.attrib.pop("rgba", None)
             g.set("material", "matte_cardboard")
-            g.set("size", "0.115 0.165 0.19")
-            g.set("pos", f"{CASE_CENTER_X:.4f} 0.135 {CASE_BOTTOM_Z - 0.198:.4f}")
+            # Bambu Lab cardboard box spans bare cardboard on +y and supports both halves of the open clamshell case on -y.
+            g.set("size", "0.120 0.275 0.19")
+            g.set("pos", f"{CASE_CENTER_X:.4f} -0.015 {CASE_BOTTOM_Z - 0.198:.4f}")
 
     ET.SubElement(
         worldbody,
@@ -597,7 +598,7 @@ def _apply_policy_rig_cameras(root: ET.Element, *, belt_speed_mps: float) -> Non
             "type": "box",
             "size": "0.05 3.5 1.8",
             "pos": "2.6 0.0 0.9",
-            "rgba": "0.88 0.88 0.90 1",
+            "rgba": "0.66 0.65 0.63 1",
             "contype": "0",
             "conaffinity": "0",
         },
@@ -606,6 +607,30 @@ def _apply_policy_rig_cameras(root: ET.Element, *, belt_speed_mps: float) -> Non
     red_case = next((b for b in worldbody.findall("body") if b.get("name") == "red_case"), None)
     if red_case is not None:
         red_case.set("pos", f"{CASE_CENTER_X:.4f} {POLICY_CASE_CENTER_Y:.4f} {CASE_BOTTOM_Z:.4f}")
+        # Add the open hinged right clamshell lid tray (matching real cell photos where saws land in either half).
+        lid_dy = -(2.0 * CASE_HALF_Y)
+        ET.SubElement(
+            red_case,
+            "geom",
+            {
+                "name": "case_lid_floor",
+                "type": "box",
+                "size": f"{CASE_HALF_X:.4f} {CASE_HALF_Y:.4f} 0.008",
+                "pos": f"0 {lid_dy:.4f} 0.008",
+                "rgba": "0.85 0.18 0.12 1",
+                "friction": "1.2 0.01 0.002",
+            },
+        )
+        for lname, lpos, lsize in (
+            ("case_lid_x_pos", f"{CASE_HALF_X - 0.006:.4f} {lid_dy:.4f} 0.022", f"0.006 {CASE_HALF_Y:.4f} 0.022"),
+            ("case_lid_x_neg", f"{-(CASE_HALF_X - 0.006):.4f} {lid_dy:.4f} 0.022", f"0.006 {CASE_HALF_Y:.4f} 0.022"),
+            ("case_lid_y_neg", f"0 {lid_dy - CASE_HALF_Y + 0.006:.4f} 0.022", f"{CASE_HALF_X:.4f} 0.006 0.022"),
+        ):
+            ET.SubElement(
+                red_case,
+                "geom",
+                {"name": lname, "type": "box", "size": lsize, "pos": lpos, "rgba": "0.85 0.18 0.12 1"},
+            )
 
     # Spawn first hole saw promptly into the belt view (matching real episode timing).
     y_step = max(0.45, 3.8 * belt_speed_mps)
@@ -763,10 +788,12 @@ def calibrate_sim_camera(model: mujoco.MjModel, data: mujoco.MjData) -> HolesawB
     )
 
 
-def _is_inside_red_case(pos: np.ndarray, *, case_center_y: float = CASE_CENTER_Y) -> bool:
+def _is_inside_red_case(pos: np.ndarray, *, case_center_y: float = CASE_CENTER_Y, clamshell: bool = False) -> bool:
+    y_min = (case_center_y - 3.0 * CASE_HALF_Y + 0.005) if clamshell else (case_center_y - CASE_HALF_Y + 0.005)
+    y_max = case_center_y + CASE_HALF_Y - 0.005
     return (
         abs(float(pos[0]) - CASE_CENTER_X) <= CASE_HALF_X - 0.005
-        and abs(float(pos[1]) - case_center_y) <= CASE_HALF_Y - 0.005
+        and y_min <= float(pos[1]) <= y_max
         and CASE_BOTTOM_Z - 0.015 <= float(pos[2]) <= CASE_BOTTOM_Z + 0.12
     )
 
@@ -982,7 +1009,7 @@ def run_policy_simulation(
     no_committed_actions: bool = False,
     stream_observations: Optional[bool] = None,
     observation_encoding: str = "jpeg",
-    noise_seed: Optional[int] = 0,
+    noise_seed: Optional[int] = None,
     out_video: Optional[Path] = None,
     video_fps: int = 15,
 ) -> Dict[str, Any]:
@@ -1040,6 +1067,7 @@ def run_policy_simulation(
             policy_adapter = "pi05_yam_red_cap"
 
     is_praxis = policy_adapter in {TOOL_POSE_MATRIX_ADAPTER, PRAXIS_HOLESAW_BIMANUAL} or detected_family == "praxis1"
+    is_declared = policy_adapter == DECLARED_ADAPTER
 
     if grant is not None:
         host: OrchestralSessionHost = OrchestralDirectHost(
@@ -1053,7 +1081,9 @@ def run_policy_simulation(
         host = OrchestralSessionHost(
             deployment_id=deployment_id,
             instruction=instruction,
-            observation_encoding="h264" if is_praxis and observation_encoding == "jpeg" else observation_encoding,
+            observation_encoding=(
+                "h264" if (is_praxis or is_declared) and observation_encoding == "jpeg" else observation_encoding
+            ),
             policy_adapter=policy_adapter,
             allow_camera_subset=(policy_adapter != "pi05_yam_red_cap"),
         )
@@ -1141,8 +1171,8 @@ def run_policy_simulation(
 
         hz = float(control_hz or (declared.control_rate_hz if declared is not None else 15.0))
         horizon = int(identity["action_horizon"])
-        eff_plan_rows = int(plan_rows or horizon)
         use_committed = (not no_committed_actions) and host.supports_committed_actions()
+        eff_plan_rows = int(plan_rows or horizon)
         use_stream_obs = is_praxis if stream_observations is None else bool(stream_observations)
         if prefetch_lead_steps is not None:
             lead = int(prefetch_lead_steps)
@@ -1186,21 +1216,41 @@ def run_policy_simulation(
                 if declared is not None:
                     from tool_pose_actions import UnreachableToolPose
 
+                    cam_shapes = dict(host.session.grant.io_spec.cameras)
+                    dec_cams = {
+                        model_cam: np.ascontiguousarray(
+                            cv2.resize(
+                                images[role],
+                                (int(cam_shapes[model_cam][1]), int(cam_shapes[model_cam][0])),
+                                interpolation=cv2.INTER_AREA,
+                            )
+                        )
+                        for role, model_cam in identity["camera_mapping"].items()
+                    }
                     state_vec = declared.state(q_meas)
                     comm_wire = declared.committed(kept_prefix) if kept_prefix is not None else None
-                    pred = host.act(
-                        images,
-                        state_vec,
+                    extra_dec: Dict[str, Any] = {}
+                    if comm_wire is not None:
+                        extra_dec["committed_actions"] = comm_wire
+                    if noise_seed is not None:
+                        extra_dec["noise_seed"] = int(noise_seed)
+                    resp = host.session.predict(
+                        cameras=dec_cams,
+                        state=state_vec,
                         instruction=instruction,
-                        noise_seed=noise_seed,
-                        committed_actions=comm_wire,
+                        episode_start=(chunks_requested == 1),
+                        **extra_dec,
                     )
-                    wire_rows = np.asarray(pred["actions"], dtype=np.float32)[:eff_plan_rows]
+                    wire_rows = np.asarray(resp.actions, dtype=np.float32)[:eff_plan_rows]
                     kept_len = len(kept_prefix) if kept_prefix is not None else 0
                     suffix = wire_rows[kept_len:]
                     seed_q = kept_prefix[-1] if kept_prefix is not None else q_meas
                     try:
-                        solved = declared.actions(suffix, seed_q) if len(suffix) else np.empty((0, 7), dtype=np.float32)
+                        solved = (
+                            declared.actions(suffix, seed_q, from_measured=(kept_len == 0))
+                            if len(suffix)
+                            else np.empty((0, 7), dtype=np.float32)
+                        )
                         if len(solved) < len(suffix):
                             ik_truncated_chunks += 1
                         new_plan = np.vstack([kept_prefix, solved]) if kept_prefix is not None else solved
@@ -1237,7 +1287,9 @@ def run_policy_simulation(
                     seed_q = kept_prefix[-1] if kept_prefix is not None else q_meas
                     try:
                         solved = (
-                            praxis_pose_actions.actions(suffix, seed_q, matrix_policy=True)
+                            praxis_pose_actions.actions(
+                                suffix, seed_q, matrix_policy=True, from_measured=(kept_len == 0)
+                            )
                             if len(suffix)
                             else np.empty((0, 7), dtype=np.float32)
                         )
@@ -1291,7 +1343,10 @@ def run_policy_simulation(
             for bid in distractor_bids:
                 distractor_min_dist = min(distractor_min_dist, float(np.linalg.norm(p_grasp - data.xpos[bid])))
 
-            in_case_now = sum(_is_inside_red_case(data.xpos[b], case_center_y=POLICY_CASE_CENTER_Y) for b in holesaw_bids)
+            in_case_now = sum(
+                _is_inside_red_case(data.xpos[b], case_center_y=POLICY_CASE_CENTER_Y, clamshell=True)
+                for b in holesaw_bids
+            )
 
             if out_video is not None and tick % vid_stride == 0:
                 panes = []
@@ -1317,11 +1372,11 @@ def run_policy_simulation(
 
     holesaws_in_case = [
         n for n, bid in zip(holesaw_names, holesaw_bids)
-        if _is_inside_red_case(data.xpos[bid], case_center_y=POLICY_CASE_CENTER_Y)
+        if _is_inside_red_case(data.xpos[bid], case_center_y=POLICY_CASE_CENTER_Y, clamshell=True)
     ]
     distractors_in_case = [
         n for n, bid in zip(distractor_names, distractor_bids)
-        if _is_inside_red_case(data.xpos[bid], case_center_y=POLICY_CASE_CENTER_Y)
+        if _is_inside_red_case(data.xpos[bid], case_center_y=POLICY_CASE_CENTER_Y, clamshell=True)
     ]
     holesaw_positions = {n: np.round(data.xpos[bid], 3).tolist() for n, bid in zip(holesaw_names, holesaw_bids)}
     q_arr = np.asarray(q_history)
@@ -1378,7 +1433,7 @@ def main() -> None:
     p.add_argument("--plan-rows", type=int, default=None, help="Rows executed per chunk")
     p.add_argument("--prefetch-lead-steps", type=int, default=None, help="Committed prefix lead steps")
     p.add_argument("--no-committed-actions", action="store_true", help="Disable committed actions")
-    p.add_argument("--noise-seed", type=int, default=0, help="Noise seed for repeatable evaluation")
+    p.add_argument("--noise-seed", type=int, default=None, help="Optional fixed noise seed per prediction")
     args = p.parse_args()
     if args.grant is not None or args.deployment is not None:
         res = run_policy_simulation(

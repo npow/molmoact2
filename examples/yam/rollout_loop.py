@@ -119,7 +119,17 @@ def checked_chunk(session, cameras, state, instruction, *, episode_start, action
         if len(suffix):
             ik_started = time.monotonic()
             try:
-                solved = pose_actions.actions(suffix, kept[-1] if len(kept) else state, matrix_policy=matrix_policy)
+                from_meas_kw = (
+                    {"from_measured": False}
+                    if len(kept) and (hasattr(pose_actions, "first_row_max_step_rad") or hasattr(pose_actions, "kinematics"))
+                    else {}
+                )
+                solved = pose_actions.actions(
+                    suffix,
+                    kept[-1] if len(kept) else state,
+                    matrix_policy=matrix_policy,
+                    **from_meas_kw,
+                )
                 chunk = np.concatenate((kept, solved))
                 if len(solved) < len(suffix):
                     print(f"[{model_label.lower()}] Tool IK kept {len(chunk)} of {len(kept) + len(suffix)} rows.",

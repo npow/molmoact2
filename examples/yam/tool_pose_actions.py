@@ -13,11 +13,12 @@ class ToolPoseActions:
     """Use a configured MuJoCo robot model and keep commands within its joint limits."""
 
     # Residuals are scaled by these tolerances. A start pose inside one tolerance is kept as is; a solved
-    # pose is accepted within ``accept_norm`` tolerances (or ``position_accept_norm`` for position when set).
+    # pose is accepted within ``accept_norm`` tolerances (or ``sub_stop_accept_norm`` for position when resting
+    # on the joint 2 home stop).
     position_tolerance = 0.002
     rotation_tolerance = 0.02
     accept_norm = 1
-    position_accept_norm = None
+    sub_stop_accept_norm = None
     # Row 0 may start farther from the measured joints than one row's step; None keeps the per-row bound.
     first_row_max_step_rad = None
     # Overhead base-wrist gimbal-lock regularization (in physical meters/rad so tighter solver tolerances keep
@@ -158,8 +159,8 @@ class ToolPoseActions:
         """
         position_tolerance, rotation_tolerance = self.position_tolerance, self.rotation_tolerance
         rot_accept = self.accept_norm * self.accept_norm
-        pos_norm = self.accept_norm if self.position_accept_norm is None else self.position_accept_norm
-        pos_accept = pos_norm * pos_norm
+        sub_norm = self.accept_norm if self.sub_stop_accept_norm is None else self.sub_stop_accept_norm
+        sub_accept = sub_norm * sub_norm
         scale = np.r_[np.full(3, 1 / position_tolerance), np.full(3, 1 / rotation_tolerance)]
         w0, w3 = gimbal_weights
         q0_ref = float(np.clip(0.0, lower[0], upper[0])) if w0 > 0 else 0.0
@@ -234,6 +235,8 @@ class ToolPoseActions:
                 kinematics_current = False
             else:
                 break
+        on_home_stop = joints[1] <= self.lower[1] + 0.05
+        pos_accept = sub_accept if on_home_stop else rot_accept
         return joints if converged(error, pos_accept, rot_accept) else None
 
     def _solve(self, data, target_position, target_rotation, previous, max_step=None):
@@ -274,12 +277,14 @@ class ToolPoseActions:
             return -np.vstack(self._jacobian(data, q)) * scale[:, None]
 
         result = self._least_squares(residual, joints, jac=jacobian, bounds=(lower, upper), max_nfev=40)
-        pos_norm = self.accept_norm if self.position_accept_norm is None else self.position_accept_norm
+        on_home_stop = result.x[1] <= self.lower[1] + 0.05
+        pos_norm = (self.sub_stop_accept_norm if (on_home_stop and self.sub_stop_accept_norm is not None)
+                    else self.accept_norm)
         if np.linalg.norm(result.fun[:3]) <= pos_norm and np.linalg.norm(result.fun[3:]) <= self.accept_norm:
             return result.x
         raise UnreachableToolPose("Tool target is unreachable within the configured joint limits and step bound")
 
-    def actions(self, rows, joint_state, *, matrix_policy=False):
+    def actions(self, rows, joint_state, *, matrix_policy=False, from_measured=True):
         rows = np.asarray(rows, dtype=np.float64)
         width = 13 if matrix_policy else 10
         if rows.ndim != 2 or not len(rows) or rows.shape[1] != width or not np.isfinite(rows).all():
@@ -310,7 +315,7 @@ class ToolPoseActions:
             try:
                 joints = self._solve(data, row[:3], np.stack((first, second, third)), joints,
                                      max_step=max(self.max_step, self.first_row_max_step_rad)
-                                     if i == 0 and self.first_row_max_step_rad else None)
+                                     if i == 0 and from_measured and self.first_row_max_step_rad else None)
             except UnreachableToolPose as error:
                 if i:
                     return output[:i].copy()
@@ -372,7 +377,7 @@ class QuatToolPoseActions(ToolPoseActions):
         """
         return np.stack([self.state(target) for target in joint_targets])
 
-    def actions(self, rows, joint_state, *, matrix_policy=False):
+    def actions(self, rows, joint_state, *, matrix_policy=False, from_measured=True):
         rows = np.asarray(rows, dtype=np.float64)
         if rows.ndim != 2 or not len(rows) or rows.shape[1] != 8 or not np.isfinite(rows).all():
             raise ValueError("Quaternion tool actions must be finite rows of width 8")
@@ -388,7 +393,8 @@ class QuatToolPoseActions(ToolPoseActions):
             self._mj.mju_quat2Mat(matrix, np.r_[row[6], row[3:6]] / norm)
             try:
                 joints = self._solve(data, row[:3], matrix.reshape(3, 3), joints,
-                                     max_step=max(self.max_step, self.first_row_max_step_rad) if i == 0 else None)
+                                     max_step=max(self.max_step, self.first_row_max_step_rad)
+                                     if i == 0 and from_measured else None)
             except UnreachableToolPose as error:
                 if i:
                     return output[:i].copy()
@@ -407,10 +413,10 @@ class HolesawSingleArmActions(ToolPoseActions):
     step_floor_rad = 0.2
     accept_norm = 2
     # At the home mechanical stop (joint2 = 0 in yam_holesaw_kinematics.urdf, z = 0.161 m), the recorded GELLO leader
-    # commands rest down to z = 0.119..0.144 m (17-42 mm below the follower's stop). Interior workspace targets still
-    # converge to 0.2 mm (0.1 * position_tolerance), while position_accept_norm=22 (44 mm) projects sub-stop home poses
-    # onto joint2 = 0 instead of truncating waiting/unfolding chunks after 1-9 rows.
-    position_accept_norm = 22
+    # commands rest down to z = 0.119..0.144 m (17-42 mm below the follower's stop). Off the stop (joint2 > 0.05),
+    # position stays within accept_norm=2 (4 mm); on the stop, sub_stop_accept_norm=20 (40 mm) projects sub-stop home
+    # poses cleanly onto joint2 = 0 instead of truncating waiting chunks.
+    sub_stop_accept_norm = 20
     # The checkpoint's predicted orientations sit about 0.06 rad (p50) off any pose the arm reaches at the predicted
     # position; its training actions solve at 0.02 rad. At 0.02 rad, IK kept a median 8 of 24 rows on the robot (16 of 74
     # chunks whole) and the rollout replanned every few ticks. At 0.1 rad, replaying that run's 74 chunks keeps a mean of
@@ -441,11 +447,11 @@ class HolesawRecipeBimanualActions(HolesawSingleArmActions):
         parked = np.r_[self.parked_state[:3], matrix, self.parked_state[-1]].astype(np.float32)
         return np.column_stack((working, np.broadcast_to(parked, (len(working), 13))))
 
-    def actions(self, rows, joint_state, *, matrix_policy=True):
+    def actions(self, rows, joint_state, *, matrix_policy=True, from_measured=True):
         rows = np.asarray(rows)
         if rows.ndim != 2 or rows.shape[1] != 26 or not np.isfinite(rows).all():
             raise ValueError("Bimanual Holesaw actions must have 26 finite values per row")
-        return super().actions(rows[:, :13], joint_state, matrix_policy=True)
+        return super().actions(rows[:, :13], joint_state, matrix_policy=True, from_measured=from_measured)
 
 
 class HolesawBimanualActions(ToolPoseActions):
@@ -484,8 +490,8 @@ class HolesawBimanualActions(ToolPoseActions):
         parked = np.r_[self.parked_state[:3], matrix, self.parked_state[-1]].astype(np.float32)
         return np.column_stack((np.broadcast_to(parked, (len(working), 13)), working))
 
-    def actions(self, rows, joint_state, *, matrix_policy=True):
+    def actions(self, rows, joint_state, *, matrix_policy=True, from_measured=True):
         rows = np.asarray(rows)
         if rows.ndim != 2 or rows.shape[1] != 26 or not np.isfinite(rows).all():
             raise ValueError("Bimanual Holesaw actions must have 26 finite values per row")
-        return super().actions(rows[:, 13:], joint_state, matrix_policy=True)
+        return super().actions(rows[:, 13:], joint_state, matrix_policy=True, from_measured=from_measured)
