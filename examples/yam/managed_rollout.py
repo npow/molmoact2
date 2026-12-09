@@ -63,8 +63,19 @@ NOISE_SEED_FAMILIES = frozenset({"pi05", "flux3-action", "longwam", "praxis1"})
 PRAXIS_HOLESAW_BIMANUAL_CHECKPOINT = (
     "file:///cache/private-checkpoints/praxis1-yam-holesaw-15hz-full-step001155"
 )
+# Bimanual Holesaw fine-tune from orchestral/models/praxis1/finetune.py: working arm in the left slot (0..12) in its
+# own base frame at grasp_site, unswapped cameras, and the dataset's base-frame parked right arm constant in 13..25.
+PRAXIS_HOLESAW_RECIPE_BIMANUAL_REPO = "hf://orchestrallabs/praxis1-yam-holesaw-conveyor-lora"
 # The single-arm Holesaw checkpoint: the working arm's pose at grasp_site in its own base frame.
 PRAXIS_HOLESAW_SINGLE_ARM_REPO = "hf://orchestrallabs/praxis-1-holesaw-single-arm"
+
+
+def praxis_holesaw_bimanual(checkpoint_uri):
+    return (checkpoint_uri or "") == PRAXIS_HOLESAW_BIMANUAL_CHECKPOINT
+
+
+def praxis_holesaw_recipe_bimanual(checkpoint_uri):
+    return (checkpoint_uri or "").split("@", 1)[0] == PRAXIS_HOLESAW_RECIPE_BIMANUAL_REPO
 
 
 def praxis_holesaw_single_arm(checkpoint_uri):
@@ -86,7 +97,7 @@ ManagedTailnetNode.__init__ = initialize_node
 TailscaleCli.run = run_tailscale
 
 # (model ID prefix, family). Every family here always uses committed actions.
-FAMILY_PREFIXES = (("pi05", "pi05"), ("gr00t", "gr00t"),
+FAMILY_PREFIXES = (("pi05", "pi05"), ("holesaw-api", "pi05"), ("gr00t", "gr00t"),
                    ("molmoact2", "molmoact2"), ("dm05", "dexmal"),
                    ("praxis1", "praxis1"), ("praxis-1", "praxis1"), ("verne", "verne"), ("isaac05", "isaac05"),
                    ("flux3-action", "flux3-action"), ("longwam", "longwam"), ("long-wam", "longwam"),
@@ -123,8 +134,8 @@ def declared_semantics(client, deployment, path=None):
     options = (getattr(deployment, "data", None) or {}).get("checkpoint_options") or {}
     reply = client._http.post("/v1alpha1/checkpoints:inspect", timeout=180, json={
         "checkpointUri": deployment.checkpoint_uri, "checkpointOptions": {k: str(v) for k, v in options.items()}})
-    if reply.status_code == 400:
-        # The deployment's own options do not describe its checkpoint (an imported Model keeps them on the
+    if getattr(reply, "status_code", 200) in (400, 404):
+        # (404: a private family the caller cannot inspect.) The deployment's own options do not describe its checkpoint (an imported Model keeps them on the
         # Model record), so the control plane cannot inspect it from here: treat it as undeclared.
         message = (reply.json() if reply.headers.get("content-type", "").startswith("application/json")
                    else {}).get("message") or reply.text
@@ -326,18 +337,23 @@ def rollout_joint_policy(host, identity, args):
     if family in {"praxis1", "verne", "rho"}:
         from tool_pose_actions import (
             HolesawBimanualActions,
+            HolesawRecipeBimanualActions,
             HolesawSingleArmActions,
             QuatToolPoseActions,
             ToolPoseActions,
         )
 
         holesaw_single_arm = family == "praxis1" and getattr(args, "praxis_holesaw_single_arm", False)
-        adapter = (QuatToolPoseActions if family == "rho" else HolesawBimanualActions if praxis_bimanual
+        holesaw_recipe_bimanual = family == "praxis1" and getattr(args, "praxis_holesaw_recipe_bimanual", False)
+        holesaw_swapped_bimanual = praxis_bimanual and not holesaw_recipe_bimanual
+        adapter = (QuatToolPoseActions if family == "rho" else HolesawRecipeBimanualActions if holesaw_recipe_bimanual
+                   else HolesawBimanualActions if holesaw_swapped_bimanual
                    else HolesawSingleArmActions if holesaw_single_arm else ToolPoseActions)
         pose_actions = adapter(
             model_path=Path(__file__).with_name("configs") / "yam_holesaw_kinematics.urdf",
             base_body="base",
-            tool_body=("rho_tool" if family == "rho" else "grasp_site" if praxis_bimanual or holesaw_single_arm
+            tool_body=("rho_tool" if family == "rho"
+                       else "grasp_site" if (praxis_bimanual or holesaw_single_arm or holesaw_recipe_bimanual)
                        else "gripper"),
             joint_names=[f"joint{i}" for i in range(1, 7)],
             # The 0.12 rad bound is per 15 Hz row; keep the same joint speed at 30 Hz.
@@ -808,6 +824,10 @@ def main():
     settings.add_argument("--committed-actions", action="store_true",
                           help="condition predictions on the queued commands; needed only for the families in "
                                "COMMITTED_ACTIONS_DEFAULT_OFF, all others always do")
+    if family == DECLARED_FAMILY:
+        settings.add_argument("--no-committed-actions", action="store_true",
+                              help="declared deployments only: run without committed actions, for a Worker whose "
+                                   "plugin does not support them yet (temporary; the default stays on)")
     settings.add_argument("--plan-rows", type=int,
                           help="rows of each chunk to execute before replanning (default: the family's, else the whole chunk)")
     settings.add_argument("--prefetch-lead-steps", type=int)
@@ -829,9 +849,17 @@ def main():
     args.soak_hours = target.soak_hours
     args.policy_family = family
     args.praxis_holesaw_single_arm = family == "praxis1" and praxis_holesaw_single_arm(deployment.checkpoint_uri)
+    args.praxis_holesaw_recipe_bimanual = (
+        family == "praxis1"
+        and not target.praxis_holesaw_bimanual
+        and praxis_holesaw_recipe_bimanual(deployment.checkpoint_uri)
+    )
     if args.instruction is None:
         args.instruction = (HOLESAW_INSTRUCTION
                             if family in HOLESAW_FINE_TUNED_FAMILIES or args.praxis_holesaw_single_arm
+                            or args.praxis_holesaw_recipe_bimanual
+                            or (family == "praxis1" and (target.praxis_holesaw_bimanual
+                                                         or praxis_holesaw_bimanual(deployment.checkpoint_uri)))
                             else OmegaConf.load(LEFT_CONFIG).storage.language_instruction)
     if args.plan_rows is not None and args.plan_rows < 1:
         settings.error("--plan-rows must be at least 1")
@@ -868,7 +896,7 @@ def main():
         "gr00t": GR00T_YAM_ADAPTER,
         "flux3-action": TEMPORAL_JOINT_ADAPTER,
         "praxis1": PRAXIS_HOLESAW_BIMANUAL if (
-            target.praxis_holesaw_bimanual or deployment.checkpoint_uri == PRAXIS_HOLESAW_BIMANUAL_CHECKPOINT
+            target.praxis_holesaw_bimanual or praxis_holesaw_bimanual(deployment.checkpoint_uri)
         ) else TOOL_POSE_MATRIX_ADAPTER,
         "verne": TOOL_POSE_ADAPTER,
         "rho": TOOL_POSE_QUAT_ADAPTER,
@@ -901,9 +929,11 @@ def main():
                 # recorded commands go slightly past the URDF limits; without both, IK refused a third of
                 # the recording's own trajectories at row 0. The executor's per-tick cap still bounds the motion.
                 first_row_max_step_rad=0.5, joint_limit_margin_rad=0.05)
-            # Committed actions are mandatory, as for every family: probe() refuses a Worker without them.
-            args.committed_actions = True
-            if args.chunk_fusion != "splice":
+            # Committed actions are on unless --no-committed-actions; probe() refuses a Worker without them.
+            args.committed_actions = not args.no_committed_actions
+            if args.no_committed_actions:
+                print("Committed actions are off for this declared Worker (--no-committed-actions).", flush=True)
+            elif args.chunk_fusion != "splice":
                 settings.error("committed actions need --chunk-fusion splice")
             probe_joints = np.r_[np.zeros(6), 0.5]
             probe_state = args.declared.state(probe_joints)

@@ -326,3 +326,90 @@ def test_host_close_aborts_transport_first_when_predict_lock_is_held():
     )
     host.close()
     assert order == ["transport.close", "session.close"]
+
+
+def test_overhead_gimbal_lock_does_not_wind_up_base_or_wrist_yaw_across_anchor_relative_home_chunks():
+    # At YAM's folded home stop (r_xy ~ 0.054 m), joint1 (+Z) and joint5 (-Z) are nearly coaxial, so equal
+    # (joint1, joint5) spin cancels tool rotation with only a ~5 cm lever arm. When an anchor-relative EE-50
+    # policy predicts ~15 mm idle lateral bias + ~14 mm sub-stop z offset across consecutive waiting chunks,
+    # unregularized IK snowballs past +1 rad while gimbal-regularized IK holds home steady and still unfolds
+    # cleanly to belt grasp poses.
+    def make_rollout_poses(stiffness_m):
+        poses = DeclaredToolPoses(
+            FLUX_EE50, state_dim=7, action_shape=(32, 10), descriptions=[CONFIGS], joint_names=JOINTS,
+            max_joint_step_rad=0.25, accept_norm=12.0, first_row_max_step_rad=0.5, joint_limit_margin_rad=0.05,
+        )
+        poses.kinematics.gimbal_stiffness_m = stiffness_m
+        return poses
+
+    unregularized = make_rollout_poses(0.0)
+    regularized = make_rollout_poses(1.9)
+    home_q = np.array([-0.0444, 0.0078, 0.0116, -0.0681, -0.0093, -0.0452, 0.9972])
+    _, rot_home = regularized._poses(home_q[None])
+    home_rot_rows = np.broadcast_to(encode_rotations(rot_home, "matrix_rows"), (32, 6))
+    rel_idle = np.linspace([0.0, 0.0, 0.0], [-0.0153, -0.0137, 0.0059], 32)
+
+    def run_idle_chunks(poses):
+        q = home_q.copy()
+        peak_q0 = peak_q4 = 0.0
+        min_q3 = 0.0
+        for _ in range(20):
+            pos_a, rot_a = poses._poses(q[None])
+            abs_pos = rel_idle @ rot_a[0].T + pos_a[0]
+            wire = np.column_stack([abs_pos, home_rot_rows, np.full(32, 0.99)])
+            solved = poses.actions(wire, q)
+            assert solved.shape == (32, 7)
+            assert np.all(solved[:, 1] >= -0.05 - 1e-6)
+            q = solved[15].copy()
+            peak_q0 = max(peak_q0, abs(float(q[0])))
+            peak_q4 = max(peak_q4, abs(float(q[4])))
+            min_q3 = min(min_q3, float(q[3]))
+        return q, peak_q0, peak_q4, min_q3
+
+    _, bad_q0, bad_q4, _ = run_idle_chunks(unregularized)
+    assert bad_q0 > 1.0 and bad_q4 > 1.0
+
+    steady_q, good_q0, good_q4, good_q3 = run_idle_chunks(regularized)
+    assert good_q0 < 0.03 and good_q4 < 0.08 and good_q3 > -0.12
+
+    # Unfolding from home to the recorded belt grasp pose solves all 32 rows with sub-2mm FK accuracy.
+    belt_joints = np.array(TRAINING_POSES[0][0])
+    unfold_path = np.linspace(steady_q, belt_joints, 32)
+    unfold_wire = regularized.committed(unfold_path)
+    unfold_solved = regularized.actions(unfold_wire, steady_q)
+    assert unfold_solved.shape == (32, 7)
+    fk_end = regularized.state(unfold_solved[-1])[:3]
+    assert np.linalg.norm(fk_end - TRAINING_POSES[0][1]) < 2e-3
+
+
+def test_declared_deployment_accepts_no_committed_actions_opt_out(monkeypatch):
+    from types import SimpleNamespace
+    import managed_rollout
+
+    seen = {}
+
+    class FakeHost:
+        def __init__(self, **kwargs):
+            pass
+
+        def open(self):
+            return dict(state_dim=7, action_dim=10, action_horizon=32, camera_mapping={"top": "images.middle"})
+
+        def close(self):
+            pass
+
+    inspection = {"ioSpec": {"stateDim": 7, "semantics": FLUX_EE50}}
+    reply = SimpleNamespace(status_code=200, raise_for_status=lambda: None, json=lambda: inspection)
+    monkeypatch.chdir(CONFIGS.parents[2])
+    monkeypatch.setattr(managed_rollout, "Orchestral", lambda: SimpleNamespace(
+        deployments=SimpleNamespace(get=lambda _: SimpleNamespace(model_id="holesaw-ee50", checkpoint_uri="hf://o/r@1")),
+        _http=SimpleNamespace(post=lambda path, json=None, timeout=None: reply, close=lambda: None)))
+    monkeypatch.setattr("orchestral_session_bridge.OrchestralSessionHost", FakeHost)
+    monkeypatch.setattr(managed_rollout, "probe", lambda host, fam, instr, **kw: seen.update(kw))
+    monkeypatch.setattr(managed_rollout, "rollout_joint_policy", lambda host, ident, args: seen.setdefault("args_ca", args.committed_actions))
+
+    for argv, expected in ((["--no-committed-actions"], False), ([], True)):
+        seen.clear()
+        monkeypatch.setattr("sys.argv", ["managed_rollout.py", *argv])
+        managed_rollout.main()
+        assert seen["committed_actions"] is expected and seen["args_ca"] is expected

@@ -461,7 +461,7 @@ def _checkpoint_geometry(contract: Any, policy_adapter="identity", *, allow_came
     if state_shape is not None or action_shape is not None:
         pairs = {
             TOOL_POSE_ADAPTER: {(7, 10)},
-            TOOL_POSE_MATRIX_ADAPTER: {(8, 13)},
+            TOOL_POSE_MATRIX_ADAPTER: {(8, 13), (16, 26)},
             PRAXIS_HOLESAW_BIMANUAL: {(16, 26)},
             TOOL_POSE_QUAT_ADAPTER: {(8, 8)},
             SINGLE_ARM_IN_14: {(14, 14)},

@@ -13,12 +13,23 @@ class ToolPoseActions:
     """Use a configured MuJoCo robot model and keep commands within its joint limits."""
 
     # Residuals are scaled by these tolerances. A start pose inside one tolerance is kept as is; a solved
-    # pose is accepted within ``accept_norm`` tolerances.
+    # pose is accepted within ``accept_norm`` tolerances (or ``position_accept_norm`` for position when set).
     position_tolerance = 0.002
     rotation_tolerance = 0.02
     accept_norm = 1
+    position_accept_norm = None
     # Row 0 may start farther from the measured joints than one row's step; None keeps the per-row bound.
     first_row_max_step_rad = None
+    # Overhead base-wrist gimbal-lock regularization (in physical meters/rad so tighter solver tolerances keep
+    # the same physical stiffness): when hinge 0 (base yaw) and hinge 4 (wrist yaw) align (|cos| above
+    # ``gimbal_cos_threshold``) and their rotation-cancelling spin d = (e_0 - sign(cos)*e_4)/sqrt(2) moves the
+    # tool by under ``gimbal_lever_threshold`` m/rad, damp joint 0 toward 0 (and resist downward wrist-pitch
+    # droop on joint 3 while joint 1 rests on its lower stop). If the damped solve exceeds ``accept_norm``,
+    # ``_solve`` falls back to the unregularized solve so every reachable pose remains reachable.
+    gimbal_cos_threshold = 0.94
+    gimbal_lever_threshold = 0.068
+    gimbal_stiffness_m = 1.9
+    gimbal_pitch_floor = -0.06
 
     def __init__(self, *, model_path, base_body, tool_body, joint_names, max_joint_step_rad):
         import mujoco
@@ -117,15 +128,42 @@ class ToolPoseActions:
         frame = self._frame_rotation()
         return (position, angular) if frame is None else (frame @ position, frame @ angular)
 
-    def _damped_solve(self, data, target_position, target_rotation, start, lower, upper, start_error=None):
+    def _gimbal_weights(self, position, angular, joints):
+        """(w0, w3) residual weights when hinge 0 and hinge 4 are nearly coaxial; (0.0, 0.0) otherwise."""
+        if self.gimbal_stiffness_m <= 0:
+            return 0.0, 0.0
+        cos_04 = float(angular[:, 0] @ angular[:, 4])
+        abs_cos = abs(cos_04)
+        if abs_cos <= self.gimbal_cos_threshold:
+            return 0.0, 0.0
+        inv_sqrt2 = 0.7071067811865475
+        sign = -1.0 if cos_04 > 0.0 else 1.0
+        d_pos = (position[:, 0] + sign * position[:, 4]) * inv_sqrt2
+        d_rot = (angular[:, 0] + sign * angular[:, 4]) * inv_sqrt2
+        lever = math.hypot(float(np.linalg.norm(d_pos)), 0.1 * float(np.linalg.norm(d_rot)))
+        if lever >= self.gimbal_lever_threshold:
+            return 0.0, 0.0
+        alpha_cos = min(1.0, (abs_cos - self.gimbal_cos_threshold) / max(0.985 - self.gimbal_cos_threshold, 1e-6))
+        alpha_lever = 1.0 - lever / self.gimbal_lever_threshold
+        w0 = (self.gimbal_stiffness_m / self.position_tolerance) * alpha_cos * alpha_lever
+        w3 = 0.35 * w0 if joints[1] <= self.lower[1] + 0.015 else 0.0
+        return float(w0), float(w3)
+
+    def _damped_solve(self, data, target_position, target_rotation, start, lower, upper, start_error=None,
+                      *, first_jacobian=None, gimbal_weights=(0.0, 0.0)):
         """Levenberg-Marquardt with an analytic Jacobian, inside the joint box; None when it does not converge.
 
         Same residual and acceptance as the ``least_squares`` fallback in ``_solve``, which handles every
         case this does not reach, so a target is reachable exactly when it was before.
         """
         position_tolerance, rotation_tolerance = self.position_tolerance, self.rotation_tolerance
-        accept = self.accept_norm * self.accept_norm
+        rot_accept = self.accept_norm * self.accept_norm
+        pos_norm = self.accept_norm if self.position_accept_norm is None else self.position_accept_norm
+        pos_accept = pos_norm * pos_norm
         scale = np.r_[np.full(3, 1 / position_tolerance), np.full(3, 1 / rotation_tolerance)]
+        w0, w3 = gimbal_weights
+        q0_ref = float(np.clip(0.0, lower[0], upper[0])) if w0 > 0 else 0.0
+        q3_ref = float(np.clip(self.gimbal_pitch_floor, lower[3], upper[3])) if w3 > 0 else 0.0
 
         def residual(joints):
             position, rotation = self._pose(data, joints)
@@ -134,25 +172,50 @@ class ToolPoseActions:
                 self._rotvec(target_rotation @ rotation.T) / rotation_tolerance,
             ))
 
-        def converged(error, limit):
-            return error[:3] @ error[:3] <= limit and error[3:] @ error[3:] <= limit
+        def objective(err, q):
+            val = float(err @ err)
+            if w0 > 0:
+                r0 = w0 * (q[0] - q0_ref)
+                val += r0 * r0
+                if w3 > 0 and q[3] < q3_ref:
+                    r3 = w3 * (q[3] - q3_ref)
+                    val += r3 * r3
+            return val
+
+        def converged(error, pos_limit, rot_limit):
+            return error[:3] @ error[:3] <= pos_limit and error[3:] @ error[3:] <= rot_limit
 
         joints = start
         error = residual(joints) if start_error is None else start_error
-        cost = error @ error
+        cost = objective(error, joints)
         kinematics_current = True  # residual(start) was the last pose evaluated, here or in ``_solve``
         damping = 1e-2
-        for _ in range(25):
-            if converged(error, 0.01):
+        for iter_idx in range(25):
+            if w0 <= 0 and converged(error, 0.01, 0.01):
                 break
-            position, angular = self._jacobian(data, joints, kinematics_current)
+            if iter_idx == 0 and first_jacobian is not None and kinematics_current:
+                position, angular = first_jacobian
+            else:
+                position, angular = self._jacobian(data, joints, kinematics_current)
             jacobian = -np.vstack((position, angular)) * scale[:, None]
             gradient = jacobian.T @ error
+            sub_stop_droop = w3 > 0 and joints[3] < q3_ref
+            if w0 > 0:
+                gradient[0] += w0 * w0 * (joints[0] - q0_ref)
+                if sub_stop_droop:
+                    gradient[3] += w3 * w3 * (joints[3] - q3_ref)
             free = ~(((joints <= lower + 1e-9) & (gradient > 0)) | ((joints >= upper - 1e-9) & (gradient < 0)))
             if not np.any(free) or np.max(np.abs(gradient[free])) < 1e-3:
                 break
             sub_j, sub_g = jacobian[:, free], gradient[free]
             normal = sub_j.T @ sub_j
+            if w0 > 0:
+                free_idx = np.flatnonzero(free)
+                if free[0]:
+                    normal[0, 0] += w0 * w0
+                if sub_stop_droop and free[3]:
+                    loc = int(np.searchsorted(free_idx, 3))
+                    normal[loc, loc] += w3 * w3
             diagonal = np.diag(normal) + 1e-9
             for _ in range(8):
                 lhs = normal.copy()
@@ -161,7 +224,7 @@ class ToolPoseActions:
                 step[free] = -np.linalg.solve(lhs, sub_g)
                 trial = np.clip(joints + step, lower, upper)
                 trial_error = residual(trial)
-                trial_cost = trial_error @ trial_error
+                trial_cost = objective(trial_error, trial)
                 if trial_cost < cost:
                     joints, error, cost = trial, trial_error, trial_cost
                     kinematics_current = True  # the accepted trial was the last pose evaluated
@@ -171,7 +234,7 @@ class ToolPoseActions:
                 kinematics_current = False
             else:
                 break
-        return joints if converged(error, accept) else None
+        return joints if converged(error, pos_accept, rot_accept) else None
 
     def _solve(self, data, target_position, target_rotation, previous, max_step=None):
         max_step = self.max_step if max_step is None else max_step
@@ -193,7 +256,16 @@ class ToolPoseActions:
         error = residual(joints)
         if error[:3] @ error[:3] <= 1 and error[3:] @ error[3:] <= 1:
             return joints
-        fast = self._damped_solve(data, target_position, target_rotation, joints, lower, upper, error)
+        first_jac = self._jacobian(data, joints, True)
+        w0, w3 = self._gimbal_weights(first_jac[0], first_jac[1], joints)
+        if w0 > 0:
+            damped = self._damped_solve(data, target_position, target_rotation, joints, lower, upper, error,
+                                        first_jacobian=first_jac, gimbal_weights=(w0, w3))
+            if damped is not None:
+                return damped
+            error = residual(joints)
+        fast = self._damped_solve(data, target_position, target_rotation, joints, lower, upper, error,
+                                  first_jacobian=first_jac)
         if fast is not None:
             return fast
         scale = np.r_[np.full(3, 1 / position_tolerance), np.full(3, 1 / rotation_tolerance)]
@@ -202,7 +274,8 @@ class ToolPoseActions:
             return -np.vstack(self._jacobian(data, q)) * scale[:, None]
 
         result = self._least_squares(residual, joints, jac=jacobian, bounds=(lower, upper), max_nfev=40)
-        if np.linalg.norm(result.fun[:3]) <= self.accept_norm and np.linalg.norm(result.fun[3:]) <= self.accept_norm:
+        pos_norm = self.accept_norm if self.position_accept_norm is None else self.position_accept_norm
+        if np.linalg.norm(result.fun[:3]) <= pos_norm and np.linalg.norm(result.fun[3:]) <= self.accept_norm:
             return result.x
         raise UnreachableToolPose("Tool target is unreachable within the configured joint limits and step bound")
 
@@ -333,6 +406,11 @@ class HolesawSingleArmActions(ToolPoseActions):
     first_row_max_step_rad = 1.0
     step_floor_rad = 0.2
     accept_norm = 2
+    # At the home mechanical stop (joint2 = 0 in yam_holesaw_kinematics.urdf, z = 0.161 m), the recorded GELLO leader
+    # commands rest down to z = 0.119..0.144 m (17-42 mm below the follower's stop). Interior workspace targets still
+    # converge to 0.2 mm (0.1 * position_tolerance), while position_accept_norm=22 (44 mm) projects sub-stop home poses
+    # onto joint2 = 0 instead of truncating waiting/unfolding chunks after 1-9 rows.
+    position_accept_norm = 22
     # The checkpoint's predicted orientations sit about 0.06 rad (p50) off any pose the arm reaches at the predicted
     # position; its training actions solve at 0.02 rad. At 0.02 rad, IK kept a median 8 of 24 rows on the robot (16 of 74
     # chunks whole) and the rollout replanned every few ticks. At 0.1 rad, replaying that run's 74 chunks keeps a mean of
@@ -343,6 +421,31 @@ class HolesawSingleArmActions(ToolPoseActions):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.max_step = max(self.max_step, self.step_floor_rad)
+
+
+class HolesawRecipeBimanualActions(HolesawSingleArmActions):
+    """Bimanual Praxis-1 Holesaw checkpoints trained by ``orchestral/models/praxis1/finetune.py``:
+    working arm in the left slot (``0..7`` / ``0..12``) in its own base frame at ``grasp_site``, and the dataset's
+    constant base-frame parked right arm in the right slot (``8..15`` / ``13..25``)."""
+
+    parked_state = np.array([-0.234083, 0.069007, 0.151377, -0.13859866,
+                             0.73765181, -0.05479971, -0.65852654, 0.009264], dtype=np.float32)
+
+    def state(self, joint_state, *, matrix_policy=True):
+        return np.r_[super().state(joint_state, matrix_policy=True), self.parked_state]
+
+    def committed(self, joint_targets, *, matrix_policy=True):
+        working = super().committed(joint_targets, matrix_policy=True)
+        matrix = np.empty(9)
+        self._mj.mju_quat2Mat(matrix, self.parked_state[3:7].astype(np.float64))
+        parked = np.r_[self.parked_state[:3], matrix, self.parked_state[-1]].astype(np.float32)
+        return np.column_stack((working, np.broadcast_to(parked, (len(working), 13))))
+
+    def actions(self, rows, joint_state, *, matrix_policy=True):
+        rows = np.asarray(rows)
+        if rows.ndim != 2 or rows.shape[1] != 26 or not np.isfinite(rows).all():
+            raise ValueError("Bimanual Holesaw actions must have 26 finite values per row")
+        return super().actions(rows[:, :13], joint_state, matrix_policy=True)
 
 
 class HolesawBimanualActions(ToolPoseActions):

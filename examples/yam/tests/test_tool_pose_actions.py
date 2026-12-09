@@ -4,7 +4,13 @@ from pathlib import Path
 
 import numpy as np
 
-from tool_pose_actions import HolesawBimanualActions, HolesawSingleArmActions, ToolPoseActions
+from tool_pose_actions import (
+    HolesawBimanualActions,
+    HolesawRecipeBimanualActions,
+    HolesawSingleArmActions,
+    ToolPoseActions,
+    UnreachableToolPose,
+)
 
 
 class ToolPoseActionsTests(unittest.TestCase):
@@ -69,6 +75,79 @@ class ToolPoseActionsTests(unittest.TestCase):
         strict = HolesawSingleArmActions(**kwargs)
         strict.rotation_tolerance = ToolPoseActions.rotation_tolerance
         self.assertEqual(len(strict.actions(rows, start, matrix_policy=True)), 1)
+
+    def test_single_arm_holesaw_projects_sub_stop_home_poses_without_truncating(self):
+        kwargs = dict(model_path=Path(__file__).resolve().parents[1] / "configs/yam_holesaw_kinematics.urdf",
+                      base_body="base", tool_body="grasp_site", joint_names=[f"joint{i}" for i in range(1, 7)],
+                      max_joint_step_rad=0.12)
+        adapter = HolesawSingleArmActions(**kwargs)
+        home = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+        interior = np.array([0.0, 0.25, 0.35, -0.15, 0.0, 0.0, 1.0], dtype=np.float32)
+        home_row = adapter.committed(home[None], matrix_policy=True)[0].copy()
+        # GELLO leader home rest sits behind and below the follower's joint2 = 0 mechanical stop.
+        home_row[0] -= 0.025
+        home_row[2] -= 0.025
+        interior_row = adapter.committed(interior[None], matrix_policy=True)[0]
+        chunk = np.vstack([home_row, np.linspace(home_row, interior_row, 6)[1:]])
+        # Orthogonalize interpolated 3x3 blocks to valid rotation matrices.
+        for r in chunk:
+            u, _, vt = np.linalg.svd(r[3:12].reshape(3, 3))
+            r[3:12] = (u @ np.diag([1.0, 1.0, np.linalg.det(u @ vt)]) @ vt).ravel()
+        solved = adapter.actions(chunk, home, matrix_policy=True)
+        self.assertEqual(len(solved), len(chunk))
+        self.assertGreaterEqual(float(solved[:, 1].min()), float(adapter.lower[1]) - 1e-6)
+        data = adapter._mj.MjData(adapter.model)
+        end_pos, _ = adapter._pose(data, solved[-1, :6].astype(np.float64))
+        self.assertLess(np.linalg.norm(end_pos - interior_row[:3]), 1e-3)
+        unrelaxed = HolesawSingleArmActions(**kwargs)
+        unrelaxed.position_accept_norm = None
+        with self.assertRaises(UnreachableToolPose):
+            unrelaxed.actions(home_row[None], home, matrix_policy=True)
+
+    def test_recipe_bimanual_holesaw_left_slot_and_committed_handoff(self):
+        from types import SimpleNamespace
+        from orchestral import IOSpec
+        from orchestral_session_bridge import TOOL_POSE_MATRIX_ADAPTER, OrchestralSessionHost
+        from rollout_loop import checked_chunk
+
+        kwargs = dict(model_path=Path(__file__).resolve().parents[1] / "configs/yam_holesaw_kinematics.urdf",
+                      base_body="base", tool_body="grasp_site", joint_names=[f"joint{i}" for i in range(1, 7)],
+                      max_joint_step_rad=0.12)
+        single = HolesawSingleArmActions(**kwargs)
+        recipe = HolesawRecipeBimanualActions(**kwargs)
+        joints = np.array([-0.03, 1.25, 1.35, -0.65, -0.20, 0.15, 0.25], dtype=np.float32)
+        state = recipe.state(joints)
+        self.assertEqual(state.shape, (16,))
+        np.testing.assert_allclose(state[:8], single.state(joints, matrix_policy=True), atol=1e-6)
+        np.testing.assert_allclose(state[8:], recipe.parked_state, atol=1e-6)
+
+        queued = joints[None].copy()
+        target = queued.copy()
+        target[0, 1] += 0.04
+        target[0, 6] = 0.8
+
+        def predict(*, state, noise_seed, committed_actions, **kw):
+            np.testing.assert_array_equal(committed_actions, recipe.committed(queued))
+            response = np.concatenate((committed_actions, recipe.committed(target)))
+            # Model drift in the right (parked) slot must never reach the working left arm.
+            response[-1, 13:16] += 2.0
+            return SimpleNamespace(actions=response)
+
+        result, _ = checked_chunk(SimpleNamespace(predict=predict), {}, joints, "pick", episode_start=False,
+                                  action_shape=(2, 26), pose_actions=recipe, matrix_policy=True,
+                                  committed_actions=queued, noise_seed=0)
+        np.testing.assert_array_equal(result[:1], queued)
+        actual_comm, expected_comm = recipe.committed(result[1:]), recipe.committed(target)
+        np.testing.assert_allclose(actual_comm[:, :3], expected_comm[:, :3], atol=1e-3)
+        np.testing.assert_allclose(actual_comm, expected_comm, atol=1e-2)
+
+        host = OrchestralSessionHost(deployment_id="metadata-only", policy_adapter=TOOL_POSE_MATRIX_ADAPTER)
+        host._configure(IOSpec(
+            cameras={"top_left": (256, 416), "wrist_left": (256, 416), "wrist_right": (256, 416)},
+            state_dim=16, action_shape=(24, 26),
+        ))
+        self.assertEqual(host.identity["camera_mapping"],
+                         {"top": "top_left", "left": "wrist_left", "right": "wrist_right"})
 
     def test_a_run_starts_from_the_near_singular_zero_pose_without_truncating_the_chunk(self):
         adapter = HolesawBimanualActions(
