@@ -455,7 +455,7 @@ def main(argv: Optional[list] = None) -> int:
         bimanual=True,
         active_arm_side=args.active_arm_side or bimanual_cfg.get("active_arm_side"),
         execution_mode=args.execution_mode or bimanual_cfg.get("execution_mode"),
-        both_arm_max_delta=bimanual_cfg.get("both_arm_max_delta"),
+        both_arm_max_delta=bimanual_cfg.get("both_arm_max_delta") or ([0.5] * 6 + [1.0]) * 2,
     )
     if mask.active_arm_side == "both":
         raise SystemExit("this example drives one arm; use --active-arm-side left or right")

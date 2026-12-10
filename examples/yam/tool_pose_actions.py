@@ -505,6 +505,17 @@ class QuatToolPoseActions(ToolPoseActions):
         return output
 
 
+class HolesawRhoActions(QuatToolPoseActions):
+    """Holesaw 30 Hz Rho adapter: keeps 0.2 mm interior precision while accepting slightly off-manifold
+    predicted quaternions (~5 deg) and sub-stop home poses without truncating 34-48% of chunks."""
+
+    position_tolerance = 0.0005
+    rotation_tolerance = 0.01
+    accept_norm = 10.0
+    sub_stop_accept_norm = 25.0
+    joint_smooth_passes = 1
+
+
 class HolesawSingleArmActions(ToolPoseActions):
     """The single-arm Holesaw Praxis checkpoint (hf://orchestrallabs/praxis-1-holesaw-single-arm): the working
     arm alone, its pose at ``grasp_site`` in its own base frame, as the dataset recorded it (no rig mount, no

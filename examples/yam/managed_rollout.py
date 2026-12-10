@@ -30,7 +30,7 @@ RIGHT_CONFIG = "examples/yam/configs/yam_deployment_right.yaml"
 # (joints 0, gripper open), so the rollout sends exactly it and uses only the left columns.
 ISAAC_PARKED_RIGHT_ARM = np.array([0, 0, 0, 0, 0, 0, 1], dtype=np.float32)
 ISAAC_BIMANUAL_CONTROL_HZ = 30  # the release checkpoint's rate; one action per 30 Hz step
-ISAAC_BIMANUAL_PLAN_ROWS = 30   # replan every second instead of running the full 2 s chunk
+ISAAC_BIMANUAL_PLAN_ROWS = 20   # replan every 0.67 s instead of running the full 2 s chunk
 # Committed actions (RTC) are on for every family except these. TEMPORARY EXCEPTION: their Orchestral
 # plugins do not support committed actions yet, so they default to off and opt in with
 # --committed-actions. Remove a family from this set when its plugin supports them.
@@ -44,10 +44,12 @@ CONTROL_HZ_30_FAMILIES = frozenset({"flux3-action", "longwam", "rho", "aw0"})
 # AW-0 keeps the RoboTwin two-arm layout: our arm is in dims 0..6 and the other arm is the constant
 # the checkpoint was trained with. Only the left seven action columns ever reach the robot.
 PARKED_RIGHT_ARM_FAMILIES = frozenset({"isaac05", "aw0"})
-# Rows of each chunk the rollout executes before replanning. Upstream DW05 runs 8 of its 32 rows.
-# GR00T (trt-bf16, ~45 ms) and MolmoAct2 (cuda-graph, ~45 ms) replan every 12 rows (0.8 s at 15 Hz) with a 3-row
-# lead so tail rows >0.8 s old never execute and red-case release pulses in rows 3..11 are never overwritten.
-DEFAULT_PLAN_ROWS = {"verne": 4, "dw05": 16, "gr00t": 12, "molmoact2": 12}
+# Rows of each chunk the rollout executes before replanning: ~0.67-0.80 s across 15 Hz (12 rows) and 30 Hz (20 rows)
+# families so >1 s stale tail rows on a moving conveyor belt never execute and red-case release pulses stay unpinned.
+DEFAULT_PLAN_ROWS = {
+    "verne": 4, "dw05": 16, "gr00t": 12, "molmoact2": 12, "fastwam": 12, "dreamzero": 12, "dexmal": 12,
+    "rho": 20, "aw0": 20, "longwam": 20, "flux3-action": 20,
+}
 # How successive chunks are joined when --chunk-fusion is not given. `splice` waits for the queued rows to run out, so a chunk
 # that arrives after ~72 ms sat ~212 ms before use (observation-to-command 288 ms for DW05 on the robot); `crossfade` takes it
 # on arrival (140 ms). Committed actions need splice, so they always use it.
@@ -100,11 +102,12 @@ def run_tailscale(self, *args, timeout=10.0):
 ManagedTailnetNode.__init__ = initialize_node
 TailscaleCli.run = run_tailscale
 
-# (model ID prefix, family). Every family here always uses committed actions.
+# (model ID prefix, family). Longer prefixes come before shorter ones ("flux3-action" before "flux3").
 FAMILY_PREFIXES = (("pi05", "pi05"), ("holesaw-api", "pi05"), ("gr00t", "gr00t"),
-                   ("molmoact2", "molmoact2"), ("dm05", "dexmal"),
+                   ("molmoact2", "molmoact2"), ("dm05", "dexmal"), ("dexmal", "dexmal"),
                    ("praxis1", "praxis1"), ("praxis-1", "praxis1"), ("verne", "verne"), ("isaac05", "isaac05"),
-                   ("flux3-action", "flux3-action"), ("longwam", "longwam"), ("long-wam", "longwam"),
+                   ("flux3-action", "flux3-action"), ("flux3", "flux3-action"),
+                   ("longwam", "longwam"), ("long-wam", "longwam"),
                    ("rho", "rho"), ("dreamzero", "dreamzero"), ("fastwam", "fastwam"),
                    ("dw05", "dw05"), ("aw0", "aw0"))
 
@@ -256,9 +259,12 @@ def committed_enabled(family, args):
     if getattr(args, "no_committed_actions", False):
         return False
     # Praxis-1's worker does not condition session.step(obs) on committed_actions; it applies post-hoc
-    # rtc.rebase_into_prefix + grip_crossfade, which overwrites rows 0..8 where praxis-1-holesaw-single-arm
-    # places its 0.90-1.00 red-case release pulse (crushing drop aperture to 0.14-0.28). Default off for it.
-    if getattr(args, "praxis_holesaw_single_arm", False) and not getattr(args, "committed_actions", False):
+    # rtc.rebase_into_prefix + grip_crossfade, which overwrites rows 0..8 where Holesaw Praxis checkpoints
+    # place their 0.90-1.00 red-case release pulse (crushing drop aperture to 0.14-0.28). Default off for them.
+    if (
+        (getattr(args, "praxis_holesaw_single_arm", False) or getattr(args, "praxis_holesaw_recipe_bimanual", False))
+        and not getattr(args, "committed_actions", False)
+    ):
         return False
     return family not in COMMITTED_ACTIONS_DEFAULT_OFF or bool(getattr(args, "committed_actions", False))
 
@@ -351,8 +357,11 @@ def rollout_joint_policy(host, identity, args):
     if args.control_hz is None:
         args.control_hz = (ISAAC_BIMANUAL_CONTROL_HZ if bimanual_layout and family == "isaac05"
                            else 30 if family in CONTROL_HZ_30_FAMILIES else 15)
+    praxis_holesaw_ft = bool(
+        getattr(args, "praxis_holesaw_single_arm", False) or getattr(args, "praxis_holesaw_recipe_bimanual", False)
+    )
     plan_rows = getattr(args, "plan_rows", None) or min(DEFAULT_PLAN_ROWS.get(family, checked_shape[0]), checked_shape[0])
-    if getattr(args, "plan_rows", None) is None and getattr(args, "praxis_holesaw_single_arm", False):
+    if getattr(args, "plan_rows", None) is None and praxis_holesaw_ft:
         # Cold-start Praxis predicts 21 active rows (0..20) and repeats row 20 into rows 21..23; stop at 21
         # so the rollout never executes or commits the 3 hold-padded freeze ticks.
         plan_rows = min(PRAXIS_COLD_START_ROWS, checked_shape[0])
@@ -364,8 +373,8 @@ def rollout_joint_policy(host, identity, args):
     if getattr(args, "fusion_rows", None) is None:
         args.fusion_rows = (
             6 if (family == DECLARED_FAMILY and not committed)
-            else 5 if (getattr(args, "praxis_holesaw_single_arm", False) and not committed)
-            else 3 if (family in {"gr00t", "molmoact2"} and not committed)
+            else 5 if (praxis_holesaw_ft and not committed)
+            else 3 if (family in {"gr00t", "molmoact2", "fastwam", "dexmal"} and not committed)
             else 4
         )
     if args.chunk_fusion is None:
@@ -373,20 +382,25 @@ def rollout_joint_policy(host, identity, args):
             "crossfade"
             if not committed and (
                 family == DECLARED_FAMILY
-                or getattr(args, "praxis_holesaw_single_arm", False)
-                or getattr(args, "no_committed_actions", False) and family in {"praxis1", "gr00t", "molmoact2"}
+                or praxis_holesaw_ft
+                or getattr(args, "no_committed_actions", False) and family in {
+                    "praxis1", "gr00t", "molmoact2", "flux3-action", "longwam", "fastwam", "aw0", "isaac05", "dexmal",
+                }
             )
             else default_chunk_fusion(family, committed)
         )
     lead_steps = args.prefetch_lead_steps
     if lead_steps is None:
-        # The default lead is about 0.5 s of queued rows: 8 at 15 Hz, 16 at 30 Hz (Rho). AW-0 measured 63 ms p50 / 70 ms p95 / 254 ms max on the Thor (2 ticks at 30 Hz), so it uses a lead of 6 (200 ms): response-to-command was ~540 ms at 16. DW05 runs a 16-row plan with a lead of 4
-        # (about 2 ticks of measured latency plus margin): a chunk spliced at the boundary is then ~4 ticks old, so 12 of its 16 rows are usable.
-        # GR00T (trt-bf16, 44-50 ms p50, 174 ms max) and MolmoAct2 (cuda-graph, 42-49 ms p50, 132 ms max) complete 100%
-        # of steady-state calls inside 3 ticks (200 ms at 15 Hz), cutting observation-to-command from ~600 ms to ~200 ms.
-        default_lead = {"verne": 1, "flux3-action": 4, "longwam": 16,
-                        "rho": 16, "aw0": 6, "dw05": 4, "praxis1": 6,
-                        "gr00t": 3, "molmoact2": 3}.get(family, 8)
+        # Match each family's measured Thor inference+IK tail latency with ~1.5-2x headroom so fresh predictions
+        # do not sit queued behind 0.5 s of stale rows on the moving conveyor:
+        # - 15 Hz fast (<65 ms): gr00t, molmoact2, fastwam, dw05, dexmal -> 3 ticks (200 ms); dreamzero -> 4 (267 ms).
+        # - 30 Hz fast (~65-95 ms): flux3-action -> 4 (133 ms); rho, longwam -> 6 (200 ms); aw0 (~165 ms) -> 7 (233 ms).
+        # - 30 Hz Isaac 0.5 (~160-200 ms) -> 8 (267 ms); 15 Hz Praxis (~300 ms) -> 6 (400 ms).
+        default_lead = {
+            "verne": 1, "flux3-action": 4, "longwam": 6, "rho": 6, "aw0": 7,
+            "dw05": 3, "praxis1": 6, "gr00t": 3, "molmoact2": 3, "fastwam": 3,
+            "dreamzero": 4, "dexmal": 3,
+        }.get(family, 8)
         if declared is not None:
             # Spliced/committed runs queue ~0.6 s of rows; fusing runs (crossfade) blend on arrival (~180 ms predict+IK),
             # so a 0.3 s lead (9 ticks at 30 Hz) eliminates hold ticks and phase lag while letting rows 0..28 execute.
@@ -407,15 +421,15 @@ def rollout_joint_policy(host, identity, args):
         from tool_pose_actions import (
             HolesawBimanualActions,
             HolesawRecipeBimanualActions,
+            HolesawRhoActions,
             HolesawSingleArmActions,
-            QuatToolPoseActions,
             ToolPoseActions,
         )
 
         holesaw_single_arm = family == "praxis1" and getattr(args, "praxis_holesaw_single_arm", False)
         holesaw_recipe_bimanual = family == "praxis1" and getattr(args, "praxis_holesaw_recipe_bimanual", False)
         holesaw_swapped_bimanual = praxis_bimanual and not holesaw_recipe_bimanual
-        adapter = (QuatToolPoseActions if family == "rho" else HolesawRecipeBimanualActions if holesaw_recipe_bimanual
+        adapter = (HolesawRhoActions if family == "rho" else HolesawRecipeBimanualActions if holesaw_recipe_bimanual
                    else HolesawBimanualActions if holesaw_swapped_bimanual
                    else HolesawSingleArmActions if holesaw_single_arm else ToolPoseActions)
         pose_actions = adapter(
@@ -425,8 +439,8 @@ def rollout_joint_policy(host, identity, args):
                        else "grasp_site" if (praxis_bimanual or holesaw_single_arm or holesaw_recipe_bimanual)
                        else "gripper"),
             joint_names=[f"joint{i}" for i in range(1, 7)],
-            # The 0.12 rad bound is per 15 Hz row; keep the same joint speed at 30 Hz.
-            max_joint_step_rad=0.12 * 15 / args.control_hz if family == "rho" else 0.12,
+            # 0.16 rad per 30 Hz row (4.8 rad/s) tracks Rho's 30 Hz wrist unfolds without truncating chunks.
+            max_joint_step_rad=0.16 if family == "rho" else 0.12,
         )
     left = OmegaConf.to_container(OmegaConf.load(LEFT_CONFIG), resolve=True)
     right = OmegaConf.to_container(OmegaConf.load(RIGHT_CONFIG), resolve=True)
@@ -883,6 +897,7 @@ def main():
         parser.error("--praxis-holesaw-bimanual requires a Praxis-1 checkpoint")
 
     if family == "pi05" and not target.probe and target.soak_hours <= 0:
+        has_max_fail = any(arg.startswith("--max-prediction-failures") for arg in rollout_args)
         sys.argv = [
             "examples/yam/rtc_rollout.py",
             "--config-path", LEFT_CONFIG,
@@ -891,12 +906,17 @@ def main():
             "--active-arm-side", "left",
             "--control-hz", "15",
             "--seconds", "300",
+            *([] if has_max_fail else ["--max-prediction-failures", "3"]),
             *([] if target.noise_seed is None else ["--noise-seed", str(target.noise_seed)]),
             *rollout_args,
         ]
         runpy.run_path(sys.argv[0], run_name="__main__")
         return
 
+    no_committed_families = {
+        DECLARED_FAMILY, "praxis1", "gr00t", "molmoact2", "flux3-action",
+        "longwam", "dw05", "fastwam", "aw0", "isaac05", "dexmal",
+    }
     settings = argparse.ArgumentParser(prog=parser.prog)
     settings.add_argument("--seconds", type=float, default=300)
     # One action per control step: 15 Hz for the checkpoints trained on 15 Hz data, 30 Hz for
@@ -906,9 +926,9 @@ def main():
     settings.add_argument("--committed-actions", action="store_true",
                           help="condition predictions on the queued commands; needed only for the families in "
                                "COMMITTED_ACTIONS_DEFAULT_OFF, all others always do")
-    if family in {DECLARED_FAMILY, "praxis1", "gr00t", "molmoact2"}:
+    if family in no_committed_families:
         settings.add_argument("--no-committed-actions", action="store_true",
-                              help="declared/praxis1/gr00t/molmoact2 deployments: run without committed actions")
+                              help="run without committed actions (uses crossfade chunk fusion by default)")
     settings.add_argument("--plan-rows", type=int,
                           help="rows of each chunk to execute before replanning (default: the family's, else the whole chunk)")
     settings.add_argument("--prefetch-lead-steps", type=int)
@@ -935,6 +955,7 @@ def main():
         and not target.praxis_holesaw_bimanual
         and praxis_holesaw_recipe_bimanual(deployment.checkpoint_uri)
     )
+    praxis_holesaw_ft = args.praxis_holesaw_single_arm or args.praxis_holesaw_recipe_bimanual
     holesaw_checkpoint = any(
         token in ((model_id or "") + " " + (getattr(deployment, "checkpoint_uri", "") or "")).lower()
         for token in ("holesaw", "conveyor")
@@ -942,8 +963,7 @@ def main():
     if args.instruction is None:
         args.instruction = (HOLESAW_INSTRUCTION
                             if family in HOLESAW_FINE_TUNED_FAMILIES or holesaw_checkpoint
-                            or args.praxis_holesaw_single_arm
-                            or args.praxis_holesaw_recipe_bimanual
+                            or praxis_holesaw_ft
                             or (family == "praxis1" and (target.praxis_holesaw_bimanual
                                                          or praxis_holesaw_bimanual(deployment.checkpoint_uri)))
                             else OmegaConf.load(LEFT_CONFIG).storage.language_instruction)
@@ -969,8 +989,8 @@ def main():
     if args.fusion_rows is None:
         args.fusion_rows = (
             6 if (family == DECLARED_FAMILY and not args.committed_actions)
-            else 5 if (args.praxis_holesaw_single_arm and not args.committed_actions)
-            else 3 if (family in {"gr00t", "molmoact2"} and not args.committed_actions)
+            else 5 if (praxis_holesaw_ft and not args.committed_actions)
+            else 3 if (family in {"gr00t", "molmoact2", "fastwam", "dexmal"} and not args.committed_actions)
             else 4
         )
     if args.chunk_fusion is None:
@@ -978,8 +998,10 @@ def main():
             "crossfade"
             if not args.committed_actions and (
                 family == DECLARED_FAMILY
-                or args.praxis_holesaw_single_arm
-                or getattr(args, "no_committed_actions", False) and family in {"praxis1", "gr00t", "molmoact2"}
+                or praxis_holesaw_ft
+                or getattr(args, "no_committed_actions", False) and family in {
+                    "praxis1", "gr00t", "molmoact2", "flux3-action", "longwam", "fastwam", "aw0", "isaac05", "dexmal",
+                }
             )
             else default_chunk_fusion(family, args.committed_actions)
         )

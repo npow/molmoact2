@@ -266,7 +266,10 @@ def test_the_parked_right_arm_never_reaches_the_robot():
     ("rho", "rho"), ("rho-holesaw-ft", "rho"), ("dreamzero", "dreamzero"), ("dreamzero-yam", "dreamzero"),
     ("fastwam", "fastwam"), ("fastwam-yam-2cam", "fastwam"), ("dw05", "dw05"), ("dw05-holesaw", "dw05"),
     ("aw0", "aw0"), ("aw0-holesaw", "aw0"),
-    ("pi05-holesaw", "pi05"), ("praxis1", "praxis1"), ("longwam-x", "longwam"), ("isaac05", "isaac05"),
+    ("pi05-holesaw", "pi05"), ("holesaw-api-full", "pi05"), ("praxis1", "praxis1"),
+    ("longwam-x", "longwam"), ("isaac05", "isaac05"),
+    ("flux3-yam-holesaw-rtc", "flux3-action"), ("flux3-yam-holesa-414532", "flux3-action"),
+    ("dexmal-dw05", "dexmal"), ("dm05-holesaw", "dexmal"),
     ("rhodium", None), ("dw055", None), ("aw01", None),
 ])
 def test_policy_family_selection(model, family):
@@ -274,15 +277,18 @@ def test_policy_family_selection(model, family):
 
 
 @pytest.mark.parametrize("family, identity, hz, lead, rows", [
-    ("rho", dict(state_dim=8, action_dim=8, action_horizon=32), 30, 16, 32),
-    ("aw0", dict(state_dim=14, action_dim=14, action_horizon=32), 30, 6, 32),
-    ("dreamzero", dict(state_dim=7, action_dim=7, action_horizon=24), 15, 8, 24),
-    ("fastwam", dict(state_dim=7, action_dim=7, action_horizon=32), 15, 8, 32),
-    ("dw05", dict(state_dim=7, action_dim=7, action_horizon=32), 15, 4, 16),
+    ("rho", dict(state_dim=8, action_dim=8, action_horizon=32), 30, 6, 20),
+    ("aw0", dict(state_dim=14, action_dim=14, action_horizon=32), 30, 7, 20),
+    ("dreamzero", dict(state_dim=7, action_dim=7, action_horizon=24), 15, 4, 12),
+    ("fastwam", dict(state_dim=7, action_dim=7, action_horizon=32), 15, 3, 12),
+    ("dw05", dict(state_dim=7, action_dim=7, action_horizon=32), 15, 3, 16),
     ("praxis1", dict(state_dim=16, action_dim=26, action_horizon=24), 15, 6, 24),
     ("gr00t", dict(state_dim=7, action_dim=7, action_horizon=16), 15, 3, 12),
     ("molmoact2", dict(state_dim=7, action_dim=7, action_horizon=16), 15, 3, 12),
-    ("longwam", dict(state_dim=7, action_dim=7, action_horizon=32), 30, 16, 32),
+    ("longwam", dict(state_dim=7, action_dim=7, action_horizon=32), 30, 6, 20),
+    ("flux3-action", dict(state_dim=7, action_dim=7, action_horizon=32), 30, 4, 20),
+    ("dexmal", dict(state_dim=7, action_dim=7, action_horizon=16), 15, 3, 12),
+    ("isaac05", dict(state_dim=14, action_dim=14, action_horizon=60), 30, 8, 20),
 ])
 def test_rollout_defaults_per_family(family, identity, hz, lead, rows, tmp_path, monkeypatch):
     class SettingsSaved(Exception):
@@ -360,7 +366,7 @@ def test_fine_tuned_families_take_no_noise_seed(model, monkeypatch, capsys):
 
 def test_overshooting_gripper_is_clipped_for_diffusion_families_only():
     overshoot = np.array([-0.2, 0.5, 1.3])
-    for family in ("dreamzero", "fastwam", "dw05", "aw0"):
+    for family in ("dreamzero", "fastwam", "dw05", "aw0", "longwam", "isaac05", "dexmal", "rho", "flux3-action"):
         np.testing.assert_array_equal(clip_predicted_aperture(overshoot, family), [0, 0.5, 1])
     with pytest.raises(ValueError, match="outside the accepted"):
         clip_predicted_aperture(overshoot, "gr00t")
@@ -446,7 +452,7 @@ def _cli(model, monkeypatch):
 
 
 def test_there_is_no_opt_out_for_the_other_families(monkeypatch, capsys):
-    _cli("fastwam", monkeypatch)
+    _cli("verne", monkeypatch)
     for argv, message in ((["--no-committed-actions"], "unrecognized arguments"),
                           (["--chunk-fusion", "rail"], "committed actions are on"),
                           (["--prefetch-lead-steps", "0"], "committed actions are on")):
@@ -676,3 +682,29 @@ def test_gr00t_and_molmoact2_support_no_committed_actions_crossfade(family, tmp_
     assert saved["fusion_rows"] == 3
     assert saved["prefetch_lead_steps"] == 3
     assert saved["plan_rows"] == 12
+
+
+def test_holesaw_rho_actions_keeps_off_manifold_and_sub_stop_chunks_whole():
+    from tool_pose_actions import HolesawRhoActions
+
+    ik = HolesawRhoActions(
+        model_path=URDF, base_body="base", tool_body="rho_tool", joint_names=JOINTS, max_joint_step_rad=0.16
+    )
+    start = CONFIGS[2]
+    path = np.linspace(start, start + np.array([0.2, 0.3, -0.1, 0.2, 0.1, 0.3, 0.0]), 20)
+    rows = np.stack([ik.state(joint) for joint in path]).astype(np.float64)
+    # Perturb quaternion orientation by ~3 deg (off the YAM 6-DOF manifold at that xyz), which truncated
+    # 34-48% of chunks under the strict 1.1 deg cap, while keeping xyz within <1 mm.
+    angle = np.deg2rad(3.0)
+    dq = np.array([np.sin(angle / 2), 0.0, 0.0, np.cos(angle / 2)])
+    for i in range(len(rows)):
+        x, y, z, w = rows[i, 3:7]
+        qx = w * dq[0] + x * dq[3] + y * dq[2] - z * dq[1]
+        qy = w * dq[1] - x * dq[2] + y * dq[3] + z * dq[0]
+        qz = w * dq[2] + x * dq[1] - y * dq[0] + z * dq[3]
+        qw = w * dq[3] - x * dq[0] - y * dq[1] - z * dq[2]
+        rows[i, 3:7] = [qx, qy, qz, qw]
+    solved = ik.actions(rows, start)
+    assert solved.shape == (20, 7)
+    for q_sol, target in zip(solved, rows):
+        assert np.linalg.norm(ik.state(q_sol)[:3] - target[:3]) < 0.004

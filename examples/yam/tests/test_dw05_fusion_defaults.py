@@ -42,6 +42,7 @@ def test_the_rollout_resolves_the_chunk_fusion_default(family, requested, expect
     monkeypatch.setattr(managed_rollout, "record_settings", save_settings)
     args = SimpleNamespace(policy_family=family, control_hz=None, prefetch_lead_steps=None, plan_rows=None,
                            chunk_fusion=requested, fusion_rows=4, shadow=False,
+                           no_committed_actions=(family == "dw05"),
                            instruction="go", rrd=tmp_path / "run.rrd", deployment="d", seconds=30, noise_seed=None)
     identity = dict(state_dim=7, action_dim=7, action_horizon=32, camera_mapping={"top": "a", "left": "b"})
     with pytest.raises(SettingsSaved):
