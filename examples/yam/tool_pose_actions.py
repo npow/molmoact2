@@ -38,13 +38,17 @@ class ToolPoseActions:
     rotation_smooth_passes = 0
     pose_smooth_passes = 0
     joint_smooth_passes = 0
+    grasp_close_dwell_s = 0.0
+    grasp_close_dwell_rows = None
+    grasp_close_z_ceiling = 0.035
 
-    def __init__(self, *, model_path, base_body, tool_body, joint_names, max_joint_step_rad):
+    def __init__(self, *, model_path, base_body, tool_body, joint_names, max_joint_step_rad, control_hz=15.0):
         import mujoco
         from scipy.optimize import least_squares
 
         self._mj = mujoco
         self._least_squares = least_squares
+        self.control_hz = float(control_hz)
         spec = mujoco.MjSpec.from_file(str(Path(model_path).expanduser()))
         # Preserve fixed tool and base links in URDFs.
         spec.compiler.fusestatic = False
@@ -66,6 +70,16 @@ class ToolPoseActions:
         self._jacr = np.zeros((3, self.model.nv))
         self._quat = np.empty(4)
         self._vec = np.empty(3)
+        grasp_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "grasp_site")
+        if grasp_id >= 0 and grasp_id != self.tool:
+            d0 = mujoco.MjData(self.model)
+            mujoco.mj_kinematics(self.model, d0)
+            r_tool = d0.xmat[self.tool].reshape(3, 3)
+            self._fingertip_offset_in_tool = r_tool.T @ (d0.xpos[grasp_id] - d0.xpos[self.tool])
+        elif tool_body == "gripper":
+            self._fingertip_offset_in_tool = np.array([0.0, 0.0, 0.1347], dtype=np.float64)
+        else:
+            self._fingertip_offset_in_tool = np.zeros(3, dtype=np.float64)
 
     def _pose(self, data, joints):
         data.qpos[self.qpos] = joints
@@ -321,41 +335,115 @@ class ToolPoseActions:
         r1 /= norms1
         return np.stack((r0, r1, np.cross(r0, r1)), axis=1)
 
-    def smooth_pose_chunk(self, rows, *, anchor_pose=None):
-        """Zero-phase [0.25, 0.50, 0.25] SE(3) filter for unpatchified matrix-pose chunks (gripper untouched)."""
-        passes = int(self.pose_smooth_passes)
-        arr = np.asarray(rows, dtype=np.float64)
-        if passes <= 0 or arr.ndim != 2 or len(arr) < 2 or arr.shape[1] != 13 or not np.isfinite(arr).all():
-            return rows
-        matrices = arr[:, 3:12].reshape(-1, 3, 3)
-        bad = (np.linalg.det(matrices) <= 0) | (
-            np.abs(matrices @ matrices.transpose(0, 2, 1) - np.eye(3)).max((1, 2)) > 0.05
-        )
-        if bad.any():
-            return rows
-        mats = self._orthonormalize_rows(arr[:, 3:12])
-        if mats is None:
-            return rows
-        pos = arr[:, :3].copy()
-        anchor_pos = anchor_rot = None
-        if anchor_pose is not None:
-            anchor_arr = np.asarray(anchor_pose, dtype=np.float64).reshape(1, 13)
-            anchor_mats = self._orthonormalize_rows(anchor_arr[:, 3:12])
-            if anchor_mats is not None:
-                anchor_pos, anchor_rot = anchor_arr[0, :3], anchor_mats[0]
-        for p in range(passes):
-            p_left = anchor_pos if (p == 0 and anchor_pos is not None) else (2.0 * pos[0] - pos[1])
-            p_pad = np.vstack((p_left[None], pos, pos[-1:]))
-            pos = 0.25 * p_pad[:-2] + 0.50 * p_pad[1:-1] + 0.25 * p_pad[2:]
-            r_left = anchor_rot[None] if (p == 0 and anchor_rot is not None) else mats[:1]
-            r_pad = np.concatenate((r_left, mats, mats[-1:]), axis=0)
-            blended = self._orthonormalize_rows((0.25 * r_pad[:-2] + 0.50 * r_pad[1:-1] + 0.25 * r_pad[2:]).reshape(len(arr), 9))
-            if blended is None:
-                break
-            mats = blended
-        out = arr.copy()
+    def _decode_pose_rows(self, arr):
+        """Decode single-arm pose rows of width 13 (matrix), 10 (rot6d), or 8 (xyzw quat) into (pos, mats, g_open)."""
+        width = arr.shape[1]
+        if width == 13:
+            matrices = arr[:, 3:12].reshape(-1, 3, 3)
+            bad = (np.linalg.det(matrices) <= 0) | (
+                np.abs(matrices @ matrices.transpose(0, 2, 1) - np.eye(3)).max((1, 2)) > 0.05
+            )
+            if bad.any():
+                return None
+            mats = self._orthonormalize_rows(arr[:, 3:12])
+            return None if mats is None else (arr[:, :3].copy(), mats, 1.0 - arr[:, 12])
+        if width == 10:
+            r0 = arr[:, 3:6].copy()
+            norms0 = np.linalg.norm(r0, axis=1, keepdims=True)
+            if np.any(norms0 < 1e-6):
+                return None
+            r0 /= norms0
+            r1 = arr[:, 6:9].copy()
+            r1 -= r0 * np.sum(r0 * r1, axis=1, keepdims=True)
+            norms1 = np.linalg.norm(r1, axis=1, keepdims=True)
+            if np.any(norms1 < 1e-6):
+                return None
+            r1 /= norms1
+            mats = np.stack((r0, r1, np.cross(r0, r1)), axis=1)
+            return arr[:, :3].copy(), mats, arr[:, 9].copy()
+        if width == 8:
+            norms = np.linalg.norm(arr[:, 3:7], axis=1)
+            if np.any(np.abs(norms - 1.0) > 0.1):
+                return None
+            mats = np.empty((len(arr), 3, 3), dtype=np.float64)
+            buf = np.empty(9, dtype=np.float64)
+            for i, row in enumerate(arr):
+                self._mj.mju_quat2Mat(buf, np.r_[row[6], row[3:6]] / norms[i])
+                mats[i] = buf.reshape(3, 3)
+            return arr[:, :3].copy(), mats, arr[:, 7].copy()
+        return None
+
+    def _encode_pose_rows(self, template_arr, pos, mats, g_open):
+        width = template_arr.shape[1]
+        out = template_arr.copy()
         out[:, :3] = pos
-        out[:, 3:12] = mats.reshape(len(arr), 9)
+        if width == 13:
+            out[:, 3:12] = mats.reshape(len(out), 9)
+            out[:, 12] = 1.0 - g_open
+        elif width == 10:
+            out[:, 3:9] = mats[:, :2, :].reshape(len(out), 6)
+            out[:, 9] = g_open
+        elif width == 8:
+            wxyz = np.empty(4, dtype=np.float64)
+            for i in range(len(out)):
+                self._mj.mju_mat2Quat(wxyz, mats[i].ravel())
+                xyzw = np.array([wxyz[1], wxyz[2], wxyz[3], wxyz[0]], dtype=np.float64)
+                if float(xyzw @ template_arr[i, 3:7]) < 0.0:
+                    xyzw = -xyzw
+                out[i, 3:7] = xyzw
+            out[:, 7] = g_open
+        return out
+
+    def _effective_dwell_rows(self):
+        if self.grasp_close_dwell_rows is not None:
+            return int(self.grasp_close_dwell_rows)
+        return int(round(float(self.grasp_close_dwell_s) * float(self.control_hz)))
+
+    def smooth_pose_chunk(self, rows, *, anchor_pose=None):
+        """Representation-agnostic SE(3) Nyquist filter + physical fingertip belt-trough close dwell
+        shared across all Cartesian tool-pose policies (13-col matrix, 10-col rot6d, 8-col quaternion)."""
+        passes = int(self.pose_smooth_passes)
+        dwell = self._effective_dwell_rows()
+        arr = np.asarray(rows, dtype=np.float64)
+        if (passes <= 0 and dwell <= 0) or arr.ndim != 2 or len(arr) < 2 or not np.isfinite(arr).all():
+            return rows
+        decoded = self._decode_pose_rows(arr)
+        if decoded is None:
+            return rows
+        pos, mats, g_open = decoded
+        if passes > 0:
+            anchor_pos = anchor_rot = None
+            if anchor_pose is not None:
+                anchor_arr = np.asarray(anchor_pose, dtype=np.float64).reshape(1, arr.shape[1])
+                anchor_dec = self._decode_pose_rows(anchor_arr)
+                if anchor_dec is not None:
+                    anchor_pos, anchor_rot = anchor_dec[0][0], anchor_dec[1][0]
+            for p in range(passes):
+                p_left = anchor_pos if (p == 0 and anchor_pos is not None) else (2.0 * pos[0] - pos[1])
+                p_pad = np.vstack((p_left[None], pos, pos[-1:]))
+                pos = 0.25 * p_pad[:-2] + 0.50 * p_pad[1:-1] + 0.25 * p_pad[2:]
+                r_left = anchor_rot[None] if (p == 0 and anchor_rot is not None) else mats[:1]
+                r_pad = np.concatenate((r_left, mats, mats[-1:]), axis=0)
+                blended = self._orthonormalize_rows(
+                    (0.25 * r_pad[:-2] + 0.50 * r_pad[1:-1] + 0.25 * r_pad[2:]).reshape(len(arr), 9)
+                )
+                if blended is None:
+                    break
+                mats = blended
+        if dwell > 0 and g_open[0] > 0.35:
+            frame = self._frame_rotation()
+            v_up = np.array([0.0, 0.0, 1.0]) if frame is None else (frame @ np.array([0.0, 0.0, 1.0]))
+            p_tip = pos + np.einsum("nij,j->ni", mats, self._fingertip_offset_in_tool)
+            z_tip = p_tip @ v_up
+            closed_idx = np.where((g_open < 0.25) & (z_tip < self.grasp_close_z_ceiling))[0]
+            if len(closed_idx):
+                c0 = int(closed_idx[0])
+                end = min(len(arr), c0 + dwell + 1)
+                z_trough = float(np.min(z_tip[max(0, c0 - 2):end]))
+                dz = np.minimum(0.0, z_trough - z_tip[c0:end])
+                pos = pos.copy()
+                pos[c0:end] += dz[:, None] * v_up[None, :]
+        out = self._encode_pose_rows(arr, pos, mats, g_open)
         return out.astype(np.asarray(rows).dtype, copy=False)
 
     def smooth_trajectory(self, solved, *, anchor=None):
@@ -505,72 +593,58 @@ class QuatToolPoseActions(ToolPoseActions):
         return output
 
 
-class HolesawRhoActions(QuatToolPoseActions):
-    """Holesaw 30 Hz Rho adapter: keeps 0.2 mm interior precision while accepting slightly off-manifold
-    predicted quaternions (~5 deg) and sub-stop home poses without truncating 34-48% of chunks."""
+class ConveyorToolPoseMixin:
+    """Shared physical conditioning for every Cartesian tool-pose conveyor policy (Praxis, Rho, Verne, ...).
 
-    position_tolerance = 0.0005
-    rotation_tolerance = 0.01
-    accept_norm = 10.0
-    sub_stop_accept_norm = 25.0
-    joint_smooth_passes = 1
-
-
-class HolesawSingleArmActions(ToolPoseActions):
-    """The single-arm Holesaw Praxis checkpoint (hf://orchestrallabs/praxis-1-holesaw-single-arm): the working
-    arm alone, its pose at ``grasp_site`` in its own base frame, as the dataset recorded it (no rig mount, no
-    parked arm). Holesaw actions are leader commands, so it takes the same row-0 cap, step floor and acceptance
-    as the bimanual Holesaw adapter (see there for the measurements)."""
+    Every tool-pose model shares the same physical URDF kinematics, leader-command row-0 lag, home-stop
+    compression, Nyquist checkerboard anti-aliasing, and 200 ms fingertip belt-trough close dwell — computed
+    automatically from ``control_hz`` and the URDF's ``tool -> grasp_site`` offset regardless of whether the
+    checkpoint encodes rotations as 3x3 matrices (Praxis), 6D rows (Verne), or quaternions (Rho).
+    """
 
     first_row_max_step_rad = 1.0
-    step_floor_rad = 0.2
-    accept_norm = 2
-    # At the home mechanical stop (joint2 = 0 in yam_holesaw_kinematics.urdf, z = 0.161 m), the recorded GELLO leader
-    # commands rest down to z = 0.119..0.144 m (17-42 mm below the follower's stop). Off the stop (joint2 > 0.05),
-    # position stays within accept_norm=2 (4 mm); on the stop, sub_stop_accept_norm=20 (40 mm) projects sub-stop home
-    # poses cleanly onto joint2 = 0 instead of truncating waiting chunks.
-    sub_stop_accept_norm = 20
-    # The checkpoint's predicted orientations sit about 0.06 rad (p50) off any pose the arm reaches at the predicted
-    # position; its training actions solve at 0.02 rad. At 0.02 rad, IK kept a median 8 of 24 rows on the robot (16 of 74
-    # chunks whole) and the rollout replanned every few ticks. At 0.1 rad, replaying that run's 74 chunks keeps a mean of
-    # 22.7 rows (67 whole), position error p95 0.2 mm, max 3.4 mm, and rotation error p95 0.12 rad, max 0.19 rad: the
-    # solve now gives up orientation, not position.
-    rotation_tolerance = 0.1
-    # The single-arm checkpoint unpatches 4 action frames per token from a randomly initialized head and exhibits a
-    # period-2 (7.5 Hz Nyquist) checkerboard in xyz/R (~15 mm, ~6 deg per row) that whipped wrist/elbow joints at
-    # +/-0.20 rad. One [0.25, 0.50, 0.25] pass already has an exact transfer zero H(pi) = 0 at the 7.5 Hz Nyquist
-    # checkerboard without over-rounding V-shaped belt grasp dives (4 cascaded passes shaved 7-11 mm off z_min).
-    # In addition, holding z at the grasp trough for ``grasp_close_dwell_rows`` (3 ticks = 200 ms at 15 Hz) when the
-    # gripper closes near the belt lets the linear_4310 jaws clamp around the hole saw's cylindrical wall instead of
-    # lifting 15-20 mm while the jaws are still closing (which pinched only the top rim and flung saws away).
-    step_regularization = 4.0
-    rotation_smooth_passes = 1
+    step_floor_rad = 0.16
+    sub_stop_accept_norm = 20.0
+    step_regularization = 3.5
     pose_smooth_passes = 1
     joint_smooth_passes = 1
-    grasp_close_dwell_rows = 3
+    grasp_close_dwell_s = 0.20
     grasp_close_z_ceiling = 0.035
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.max_step = max(self.max_step, self.step_floor_rad)
 
-    def smooth_pose_chunk(self, rows, *, anchor_pose=None):
-        smoothed = super().smooth_pose_chunk(rows, anchor_pose=anchor_pose)
-        dwell = int(self.grasp_close_dwell_rows)
-        arr = np.asarray(smoothed, dtype=np.float64)
-        if dwell <= 0 or arr.ndim != 2 or len(arr) < 2 or arr.shape[1] != 13:
-            return smoothed
-        g_open = 1.0 - arr[:, 12]
-        if g_open[0] > 0.35:
-            closed_idx = np.where((g_open < 0.25) & (arr[:, 2] < self.grasp_close_z_ceiling))[0]
-            if len(closed_idx):
-                c0 = int(closed_idx[0])
-                end = min(len(arr), c0 + dwell + 1)
-                z_trough = float(np.min(arr[max(0, c0 - 2):end, 2]))
-                out = arr.copy()
-                out[c0:end, 2] = np.minimum(out[c0:end, 2], z_trough)
-                return out.astype(np.asarray(smoothed).dtype, copy=False)
-        return smoothed
+
+class HolesawRhoActions(ConveyorToolPoseMixin, QuatToolPoseActions):
+    """Holesaw 30 Hz Rho adapter: inherits shared conveyor tool-pose Nyquist filtering & 200 ms fingertip
+    belt-trough dwell while keeping 0.5 mm interior precision and accepting ~5 deg off-manifold quaternions."""
+
+    position_tolerance = 0.0005
+    rotation_tolerance = 0.01
+    accept_norm = 10.0
+    sub_stop_accept_norm = 25.0
+
+
+class HolesawVerneActions(ConveyorToolPoseMixin, ToolPoseActions):
+    """Holesaw Verne adapter: inherits shared conveyor tool-pose Nyquist filtering, 200 ms fingertip dwell
+    (mapped automatically from flange ``gripper`` to ``grasp_site``), and sub-stop home projection."""
+
+    accept_norm = 2.0
+    rotation_tolerance = 0.08
+
+
+class HolesawSingleArmActions(ConveyorToolPoseMixin, ToolPoseActions):
+    """The single-arm Holesaw Praxis checkpoint (hf://orchestrallabs/praxis-1-holesaw-single-arm): the working
+    arm alone, its pose at ``grasp_site`` in its own base frame, as the dataset recorded it (no rig mount, no
+    parked arm). Inherits shared ``ConveyorToolPoseMixin`` conditioning."""
+
+    step_floor_rad = 0.2
+    accept_norm = 2
+    sub_stop_accept_norm = 20
+    rotation_tolerance = 0.1
+    step_regularization = 4.0
+    rotation_smooth_passes = 1
 
 
 class HolesawRecipeBimanualActions(HolesawSingleArmActions):

@@ -144,8 +144,8 @@ def build_holesaw_sim_model(
     opt.set("timestep", "0.002")
     opt.set("integrator", "implicitfast")
     opt.set("cone", "elliptic")
-    opt.set("impratio", "5")
-    opt.set("noslip_iterations", "3")
+    opt.set("impratio", "10")
+    opt.set("noslip_iterations", "0")
 
     # Visual framebuffer & bright warehouse ambient lighting matching the real rig.
     vis = root.find("visual")
@@ -202,8 +202,8 @@ def build_holesaw_sim_model(
                     "rgba": "0.15 0.15 0.16 1",
                     "friction": "2.6 0.015 0.003",
                     "condim": "4",
-                    "solref": "0.006 1",
-                    "solimp": "0.95 0.99 0.001",
+                    "solref": "0.014 1",
+                    "solimp": "0.90 0.96 0.002",
                 },
             )
 
@@ -426,8 +426,8 @@ def build_holesaw_sim_model(
                 "rgba": "0.96 0.96 0.97 1",
                 "friction": "1.8 0.01 0.002",
                 "condim": "4",
-                "solref": "0.006 1",
-                "solimp": "0.95 0.99 0.001",
+                "solref": "0.014 1",
+                "solimp": "0.90 0.96 0.002",
             },
         )
         # Visual dark bore cap on top so it looks like a hollow hole saw.
@@ -518,10 +518,10 @@ def build_holesaw_sim_model(
             {
                 "name": f"act_{jname}",
                 "joint": jname,
-                "kp": "900",
-                "kv": "35",
+                "kp": "450",
+                "kv": "28",
                 "ctrlrange": f"0 {FINGER_MAX_Q}",
-                "forcerange": "-30 30",
+                "forcerange": "-14 14",
             },
         )
     ET.SubElement(
@@ -1098,6 +1098,7 @@ def run_policy_simulation(
             observation_encoding="h264" if observation_encoding == "jpeg" else observation_encoding,
             policy_adapter=policy_adapter,
             allow_camera_subset=(policy_adapter != "pi05_yam_red_cap"),
+            camera_map=(semantics.get("camera_map") if is_declared and isinstance(semantics, dict) else None),
         )
 
     model, holesaw_names, distractor_names = build_holesaw_sim_model(
@@ -1146,13 +1147,11 @@ def run_policy_simulation(
         from managed_rollout import (
             COMMITTED_ACTIONS_DEFAULT_OFF,
             CONTROL_HZ_30_FAMILIES,
-            DEFAULT_PLAN_ROWS,
             HOLD_GRIPPER_ROWS,
             ISAAC_BIMANUAL_CONTROL_HZ,
-            ISAAC_BIMANUAL_PLAN_ROWS,
             ISAAC_PARKED_RIGHT_ARM,
             PARKED_RIGHT_ARM_FAMILIES,
-            PRAXIS_COLD_START_ROWS,
+            conveyor_plan_rows,
             dexmal_legacy_pi_joint1,
             holesaw_declared_poses,
             praxis_holesaw_recipe_bimanual,
@@ -1166,44 +1165,14 @@ def run_policy_simulation(
             HolesawRecipeBimanualActions,
             HolesawRhoActions,
             HolesawSingleArmActions,
-            ToolPoseActions,
+            HolesawVerneActions,
         )
 
         fam = detected_family or ("declared" if policy_adapter == DECLARED_ADAPTER else "pi05")
         declared = None
-        pose_actions = None
         if policy_adapter == DECLARED_ADAPTER:
             assert semantics is not None, "--semantics JSON is required for declared_semantics policy_adapter"
             declared = holesaw_declared_poses(semantics, identity)
-            pose_actions = declared
-        elif is_praxis or fam in {"rho", "verne"}:
-            if fam == "rho":
-                adapter_cls = HolesawRhoActions
-                tool_body = "rho_tool"
-                step_rad = 0.16
-            elif fam == "verne":
-                adapter_cls = ToolPoseActions
-                tool_body = "gripper"
-                step_rad = 0.12
-            elif policy_adapter == PRAXIS_HOLESAW_BIMANUAL:
-                adapter_cls = HolesawBimanualActions
-                tool_body = "grasp_site"
-                step_rad = 0.12
-            elif identity["state_dim"] == 16 or praxis_holesaw_recipe_bimanual(checkpoint_uri):
-                adapter_cls = HolesawRecipeBimanualActions
-                tool_body = "grasp_site"
-                step_rad = 0.12
-            else:
-                adapter_cls = HolesawSingleArmActions
-                tool_body = "grasp_site"
-                step_rad = 0.12
-            pose_actions = adapter_cls(
-                model_path=Path(__file__).with_name("configs") / "yam_holesaw_kinematics.urdf",
-                base_body="base",
-                tool_body=tool_body,
-                joint_names=[f"joint{i}" for i in range(1, 7)],
-                max_joint_step_rad=step_rad,
-            )
 
         bimanual_14 = fam in PARKED_RIGHT_ARM_FAMILIES and (identity["state_dim"], identity["action_dim"]) == (14, 14)
         state_padding = ISAAC_PARKED_RIGHT_ARM if bimanual_14 else None
@@ -1224,6 +1193,38 @@ def run_policy_simulation(
                 else 15.0
             )
         )
+
+        pose_actions = declared
+        if declared is None and (is_praxis or fam in {"rho", "verne"}):
+            if fam == "rho":
+                adapter_cls = HolesawRhoActions
+                tool_body = "rho_tool"
+                step_rad = 0.16
+            elif fam == "verne":
+                adapter_cls = HolesawVerneActions
+                tool_body = "gripper"
+                step_rad = 0.12
+            elif policy_adapter == PRAXIS_HOLESAW_BIMANUAL:
+                adapter_cls = HolesawBimanualActions
+                tool_body = "grasp_site"
+                step_rad = 0.12
+            elif identity["state_dim"] == 16 or praxis_holesaw_recipe_bimanual(checkpoint_uri):
+                adapter_cls = HolesawRecipeBimanualActions
+                tool_body = "grasp_site"
+                step_rad = 0.12
+            else:
+                adapter_cls = HolesawSingleArmActions
+                tool_body = "grasp_site"
+                step_rad = 0.12
+            pose_actions = adapter_cls(
+                model_path=Path(__file__).with_name("configs") / "yam_holesaw_kinematics.urdf",
+                base_body="base",
+                tool_body=tool_body,
+                joint_names=[f"joint{i}" for i in range(1, 7)],
+                max_joint_step_rad=step_rad,
+                control_hz=hz,
+            )
+
         horizon = int(identity["action_horizon"])
         default_no_committed = (
             no_committed_actions
@@ -1236,12 +1237,12 @@ def run_policy_simulation(
 
         if plan_rows is not None:
             eff_plan_rows = int(plan_rows)
-        elif praxis_ft:
-            eff_plan_rows = min(PRAXIS_COLD_START_ROWS, horizon)
-        elif bimanual_14 and fam == "isaac05":
-            eff_plan_rows = min(ISAAC_BIMANUAL_PLAN_ROWS, horizon)
+        elif declared is not None:
+            eff_plan_rows = horizon
         else:
-            eff_plan_rows = min(DEFAULT_PLAN_ROWS.get(fam, horizon), horizon)
+            eff_plan_rows = conveyor_plan_rows(
+                fam, hz, horizon, praxis_cold_start=praxis_ft, bimanual_isaac=bimanual_14
+            )
 
         use_stream_obs = (
             (declared.frame_stream if declared is not None else (fam in {"longwam", "praxis1"} and not praxis_single_arm))
@@ -1256,10 +1257,10 @@ def run_policy_simulation(
             lead = min(4, eff_plan_rows - 1) if use_committed else 0
         else:
             default_lead = {
-                "verne": 1, "flux3-action": 4, "longwam": 6, "rho": 6, "aw0": 7,
-                "dw05": 3, "praxis1": 6, "gr00t": 3, "molmoact2": 3, "fastwam": 3,
+                "verne": 1, "flux3-action": 4, "longwam": 6, "rho": 5, "aw0": 7,
+                "dw05": 4 if not use_committed else 3, "praxis1": 6, "gr00t": 3, "molmoact2": 3, "fastwam": 3,
                 "dreamzero": 4, "dexmal": 3,
-            }.get(fam, 8)
+            }.get(fam, max(3, round(0.25 * hz)))
             if fam == "flux3-action" and "history_rows" in identity and use_committed:
                 default_lead = 7
             lead = min(default_lead, eff_plan_rows - 1)
@@ -1281,7 +1282,7 @@ def run_policy_simulation(
         blend_rows = (
             6 if (declared is not None and not use_committed)
             else 5 if (praxis_ft and not use_committed)
-            else 3 if (fam in {"gr00t", "molmoact2", "fastwam", "dexmal"} and not use_committed)
+            else max(3, round(0.20 * hz)) if not use_committed
             else 4
         )
         chunk_plan = (

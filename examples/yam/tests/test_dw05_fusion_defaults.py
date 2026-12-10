@@ -10,15 +10,17 @@ YAM = Path(__file__).resolve().parents[1]
 
 
 def test_only_dw05_fuses_by_default_and_committed_actions_always_splice():
-    assert managed_rollout.CHUNK_FUSION_DEFAULTS == {"dw05": "crossfade"}
+    assert managed_rollout.CHUNK_FUSION_DEFAULTS == {"dw05": "crossfade", "rho": "crossfade"}
     assert managed_rollout.default_chunk_fusion("dw05", committed=False) == "crossfade"
+    assert managed_rollout.default_chunk_fusion("rho", committed=False) == "crossfade"
     assert managed_rollout.default_chunk_fusion("dw05", committed=True) == "splice"
-    for family in ("rho", "dreamzero", "fastwam", "aw0", "gr00t", "pi05", "longwam", "praxis1"):
+    assert managed_rollout.default_chunk_fusion("rho", committed=True) == "splice"
+    for family in ("dreamzero", "fastwam", "aw0", "gr00t", "pi05", "longwam", "praxis1"):
         assert managed_rollout.default_chunk_fusion(family, committed=False) == "splice"
 
 
 def test_only_dw05_holds_the_gripper():
-    assert managed_rollout.HOLD_GRIPPER_ROWS == {"dw05": 4}
+    assert managed_rollout.HOLD_GRIPPER_ROWS == {"dw05": 2}
 
 
 @pytest.mark.parametrize("family, requested, expected", [

@@ -277,11 +277,11 @@ def test_policy_family_selection(model, family):
 
 
 @pytest.mark.parametrize("family, identity, hz, lead, rows", [
-    ("rho", dict(state_dim=8, action_dim=8, action_horizon=32), 30, 6, 20),
+    ("rho", dict(state_dim=8, action_dim=8, action_horizon=32), 30, 5, 14),
     ("aw0", dict(state_dim=14, action_dim=14, action_horizon=32), 30, 7, 20),
     ("dreamzero", dict(state_dim=7, action_dim=7, action_horizon=24), 15, 4, 12),
     ("fastwam", dict(state_dim=7, action_dim=7, action_horizon=32), 15, 3, 12),
-    ("dw05", dict(state_dim=7, action_dim=7, action_horizon=32), 15, 3, 16),
+    ("dw05", dict(state_dim=7, action_dim=7, action_horizon=32), 15, 3, 12),
     ("praxis1", dict(state_dim=16, action_dim=26, action_horizon=24), 15, 6, 24),
     ("gr00t", dict(state_dim=7, action_dim=7, action_horizon=16), 15, 3, 12),
     ("molmoact2", dict(state_dim=7, action_dim=7, action_horizon=16), 15, 3, 12),
@@ -800,4 +800,67 @@ def test_temporal_flux3_joint_defaults_to_lead_7_and_warmup_timeout_scales_up(tm
         )
     assert saved["committed_actions"] is True
     assert (saved["chunk_fusion"], saved["prefetch_lead_steps"], saved["plan_rows"]) == ("splice", 7, 20)
+
+
+def test_conveyor_tool_pose_class_unifies_nyquist_and_fingertip_dwell_across_praxis_rho_verne():
+    from tool_pose_actions import HolesawRhoActions, HolesawSingleArmActions, HolesawVerneActions
+
+    praxis = HolesawSingleArmActions(
+        model_path=URDF, base_body="base", tool_body="grasp_site", joint_names=JOINTS,
+        max_joint_step_rad=0.12, control_hz=15.0,
+    )
+    rho = HolesawRhoActions(
+        model_path=URDF, base_body="base", tool_body="rho_tool", joint_names=JOINTS,
+        max_joint_step_rad=0.16, control_hz=30.0,
+    )
+    verne = HolesawVerneActions(
+        model_path=URDF, base_body="base", tool_body="gripper", joint_names=JOINTS,
+        max_joint_step_rad=0.12, control_hz=15.0,
+    )
+    # 200 ms physical dwell scales automatically with control_hz (3 rows at 15 Hz, 6 rows at 30 Hz).
+    assert (praxis._effective_dwell_rows(), rho._effective_dwell_rows(), verne._effective_dwell_rows()) == (3, 6, 3)
+    assert np.linalg.norm(praxis._fingertip_offset_in_tool) < 1e-6
+    assert abs(np.linalg.norm(rho._fingertip_offset_in_tool) - 0.1347) < 0.01
+    assert np.allclose(verne._fingertip_offset_in_tool, [0.0, 0.0, 0.1347], atol=1e-4)
+
+    # Construct a belt-dive + premature lift trajectory where grasp_site dips to z = -0.020 m at c0=3,
+    # closes the gripper, and tries to lift immediately by +25 mm while jaws are still closing.
+    eye = np.eye(3, dtype=np.float64)
+    # Point tool approach axis straight down toward belt: grasp_site Z down -> Rx(pi).
+    r_down = np.array([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]], dtype=np.float64)
+    z_tip_raw = np.array([0.04, 0.01, -0.015, -0.020, -0.005, 0.010, 0.025, 0.040, 0.055, 0.070], dtype=np.float64)
+    g_open = np.array([1.0, 0.8, 0.5, 0.1, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+
+    # 1) Praxis (width 13, grasp_site, 1 = closed)
+    praxis_rows = np.column_stack([
+        np.full(10, 0.48), np.zeros(10), z_tip_raw,
+        np.broadcast_to(r_down.ravel(), (10, 9)),
+        1.0 - g_open,
+    ])
+    praxis_out = praxis.smooth_pose_chunk(praxis_rows)
+    assert np.max(praxis_out[3:7, 2]) <= np.min(praxis_out[1:7, 2]) + 1e-6
+
+    # 2) Verne (width 10 rot6d, gripper flange 13.47 cm above grasp_site when pointing down, 1 = open)
+    flange_z = z_tip_raw + 0.1347
+    verne_rows = np.column_stack([
+        np.full(10, 0.48), np.zeros(10), flange_z,
+        np.broadcast_to(r_down[:2].ravel(), (10, 6)),
+        g_open,
+    ])
+    verne_out = verne.smooth_pose_chunk(verne_rows)
+    assert np.max(verne_out[3:7, 2]) <= np.min(verne_out[1:7, 2]) + 1e-6
+
+    # 3) Rho (width 8 xyzw quat, rho_tool near flange with +Z_rho pointing UP when gripper points down!)
+    r_rho = np.eye(3, dtype=np.float64)  # rho_tool has rpy=(pi, 0, pi/2) from gripper, so R_rho=I means gripper down
+    p_tip_offset_world = r_rho @ rho._fingertip_offset_in_tool
+    rho_pos = np.column_stack([np.full(10, 0.48), np.zeros(10), z_tip_raw]) - p_tip_offset_world[None, :]
+    rho_rows = np.column_stack([
+        rho_pos,
+        np.broadcast_to([0.0, 0.0, 0.0, 1.0], (10, 4)),
+        g_open,
+    ])
+    rho_out = rho.smooth_pose_chunk(rho_rows)
+    assert np.max(rho_out[3:10, 2]) <= np.min(rho_out[1:10, 2]) + 1e-6
+    assert eye is not None
+
 

@@ -1,0 +1,31 @@
+{
+  "control_rate_hz": 30,
+  "episode_time": true,
+  "group": "left",
+  "camera_map": {
+    "camera_2": "top",
+    "camera_0": "left",
+    "camera_1": "right"
+  },
+  "tools": {
+    "grasp_site": {
+      "urdf_sha256": "7440298c24f726b6bb9c70ca90297e585619a7f4e952b4e2f63657548a29255a",
+      "base_link": "base",
+      "link": "gripper",
+      "xyz": [0.0, 0.0, 0.1347],
+      "rpy": [0.0, 0.0, 1.5707963267948966]
+    }
+  },
+  "state": [
+    {"name": "left_pos", "kind": "tool_position", "width": 3, "group": "left", "tool": "grasp_site"},
+    {"name": "left_rot", "kind": "tool_rotation", "width": 3, "group": "left", "tool": "grasp_site", "encoding": "axis_angle"},
+    {"name": "left_gripper", "kind": "gripper", "width": 1, "group": "left", "open_value": 1.0, "closed_value": 0.0},
+    {"name": "right_parked", "kind": "unused", "width": 10, "undriven_value": [0.2453, 0.0, 0.1735, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]}
+  ],
+  "action": [
+    {"name": "left_pos", "kind": "tool_position", "width": 3, "group": "left", "tool": "grasp_site", "reference": "absolute"},
+    {"name": "left_rot", "kind": "tool_rotation", "width": 6, "group": "left", "tool": "grasp_site", "encoding": "matrix_rows", "reference": "absolute"},
+    {"name": "left_gripper", "kind": "gripper", "width": 1, "group": "left", "open_value": 1.0, "closed_value": 0.0, "reference": "absolute"},
+    {"name": "right_base_progress", "kind": "unused", "width": 20}
+  ]
+}
