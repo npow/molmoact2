@@ -91,7 +91,7 @@ def checked_chunk(session, cameras, state, instruction, *, episode_start, action
         print(f"[{model_label.lower()}] Re-opened QUIC transport onto the active Worker.", flush=True)
     if predict_timeout is not None:
         transport = getattr(session, "_transport", None)
-        if isinstance(getattr(transport, "_timeout_s", None), (int, float)) and transport._timeout_s > predict_timeout:
+        if isinstance(getattr(transport, "_timeout_s", None), (int, float)):
             transport._timeout_s = float(predict_timeout)
     requested = time.monotonic()
     response = session.predict(cameras=cameras, state=query_state, instruction=instruction,
@@ -346,7 +346,7 @@ def observe(session, frames, joints, instruction, *, pose_actions=None, matrix_p
     redial_session_transport(session, timeout_s=predict_timeout)
     if predict_timeout is not None:
         transport = getattr(session, "_transport", None)
-        if isinstance(getattr(transport, "_timeout_s", None), (int, float)) and transport._timeout_s > predict_timeout:
+        if isinstance(getattr(transport, "_timeout_s", None), (int, float)):
             transport._timeout_s = float(predict_timeout)
     state = pose_actions.state(joints, matrix_policy=matrix_policy) if pose_actions else joints
     if joint1_offset and pose_actions is None:

@@ -763,3 +763,41 @@ def test_dexmal_holesaw_defaults_to_crossfade_and_shifts_legacy_pi_joint1(tmp_pa
     assert (saved["chunk_fusion"], saved["fusion_rows"], saved["prefetch_lead_steps"], saved["plan_rows"]) == (
         "crossfade", 3, 3, 10
     )
+
+
+def test_temporal_flux3_joint_defaults_to_lead_7_and_warmup_timeout_scales_up(tmp_path, monkeypatch):
+    transport = SimpleNamespace(_timeout_s=2.5, _closed=False)
+    observed_timeouts = []
+
+    def predict(*, cameras, state, instruction, episode_start, **kwargs):
+        observed_timeouts.append(transport._timeout_s)
+        return SimpleNamespace(actions=np.zeros((16, 7), dtype=np.float32))
+
+    session = SimpleNamespace(predict=predict, _transport=transport, _dead=None)
+    measured = np.zeros(7, dtype=np.float32)
+    checked_chunk(session, {}, measured, HOLESAW, episode_start=True, action_shape=(16, 7), predict_timeout=15.0)
+    checked_chunk(session, {}, measured, HOLESAW, episode_start=False, action_shape=(16, 7), predict_timeout=2.5)
+    assert observed_timeouts == [15.0, 2.5]
+
+    saved = {}
+
+    class Stop(Exception):
+        pass
+
+    monkeypatch.chdir(YAM.parents[1])
+    monkeypatch.setattr("builtins.input", lambda _: "")
+    monkeypatch.setattr(managed_rollout, "record_settings", lambda p, s: (saved.update(s), (_ for _ in ()).throw(Stop()))[0])
+    args = SimpleNamespace(
+        policy_family="flux3-action", control_hz=None, prefetch_lead_steps=None, plan_rows=None,
+        chunk_fusion=None, fusion_rows=None, shadow=False, instruction=HOLESAW,
+        rrd=tmp_path / "run.rrd", deployment="flux3-yam-holesa-946e57", seconds=30, noise_seed=None,
+    )
+    with pytest.raises(Stop):
+        managed_rollout.rollout_joint_policy(
+            None,
+            dict(state_dim=7, action_dim=7, action_horizon=42, history_rows=8, camera_mapping={"top": "a", "left": "b"}),
+            args,
+        )
+    assert saved["committed_actions"] is True
+    assert (saved["chunk_fusion"], saved["prefetch_lead_steps"], saved["plan_rows"]) == ("splice", 7, 20)
+

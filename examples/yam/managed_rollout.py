@@ -432,6 +432,10 @@ def rollout_joint_policy(host, identity, args):
             "dw05": 3, "praxis1": 6, "gr00t": 3, "molmoact2": 3, "fastwam": 3,
             "dreamzero": 4, "dexmal": 3,
         }.get(family, 8)
+        if family == "flux3-action" and "history_rows" in identity and committed:
+            # 42x7 8-frame temporal Flux3 joint checkpoints take ~190 ms p50 on 1x B200 (~5.8 ticks at 30 Hz);
+            # lead=7 (233 ms, well inside rtc_max_prefix=16) avoids missing 30 Hz chunk boundaries.
+            default_lead = 7
         if declared is not None:
             # Spliced/committed runs queue ~0.6 s of rows; fusing runs (crossfade) blend on arrival (~180 ms predict+IK),
             # so a 0.3 s lead (9 ticks at 30 Hz) eliminates hold ticks and phase lag while letting rows 0..28 execute.
@@ -566,7 +570,7 @@ def rollout_joint_policy(host, identity, args):
                             warm_history = TemporalJointHistory(identity["history_rows"])
                             warm_history.observe(frames, measured[:7])
                             warm_cameras, history_inputs = warm_history.inputs()
-                        warmup_timeout = max(predict_timeout, 10.0)
+                        warmup_timeout = max(predict_timeout, 15.0)
                         for attempt in range(3):
                             try:
                                 _, warm_elapsed = rollout["checked_chunk"](
