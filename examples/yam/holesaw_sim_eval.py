@@ -1169,15 +1169,22 @@ def run_policy_simulation(
                 max_joint_step_rad=0.12,
             )
 
+        from chunk_fusion import ChunkPlan
+        from managed_rollout import PRAXIS_COLD_START_ROWS, praxis_holesaw_single_arm as _is_praxis_sa
+
+        praxis_single_arm = is_praxis and _is_praxis_sa(checkpoint_uri) and identity["state_dim"] == 8
         hz = float(control_hz or (declared.control_rate_hz if declared is not None else 15.0))
         horizon = int(identity["action_horizon"])
-        use_committed = (not no_committed_actions) and host.supports_committed_actions()
-        eff_plan_rows = int(plan_rows or horizon)
-        use_stream_obs = is_praxis if stream_observations is None else bool(stream_observations)
+        default_no_committed = no_committed_actions or praxis_single_arm
+        use_committed = (not default_no_committed) and host.supports_committed_actions()
+        eff_plan_rows = int(plan_rows or (min(PRAXIS_COLD_START_ROWS, horizon) if praxis_single_arm else horizon))
+        use_stream_obs = (
+            (is_praxis and not praxis_single_arm) if stream_observations is None else bool(stream_observations)
+        )
         if prefetch_lead_steps is not None:
             lead = int(prefetch_lead_steps)
         elif is_praxis:
-            lead = min(6, eff_plan_rows - 1) if use_committed else 0
+            lead = min(6, eff_plan_rows - 1) if (use_committed or praxis_single_arm) else 0
         else:
             lead = min(4 if hz <= 15.0 else 8, eff_plan_rows - 1) if use_committed else 0
 
@@ -1191,7 +1198,10 @@ def run_policy_simulation(
         grasp_site_id = model.site("grasp_site").id
         distractor_min_dist = 10.0
 
+        use_crossfade_plan = praxis_single_arm and not use_committed
+        chunk_plan = ChunkPlan("crossfade", blend_rows=5) if use_crossfade_plan else None
         queued: List[np.ndarray] = []
+        prev_q6_safe: Optional[np.ndarray] = None
         done_t: Optional[float] = None
         observed_since_predict = 0
         host.begin_episode()
@@ -1205,7 +1215,8 @@ def run_policy_simulation(
             )
             q_history.append(q_meas.copy())
 
-            if len(queued) <= lead:
+            queued_len = len(chunk_plan) if chunk_plan is not None else len(queued)
+            if queued_len <= lead:
                 images = {}
                 for role in identity["camera_mapping"]:
                     renderer.update_scene(data, camera=role_to_sim_cam[role])
@@ -1286,17 +1297,28 @@ def run_policy_simulation(
                     suffix = wire_rows[kept_len:]
                     seed_q = kept_prefix[-1] if kept_prefix is not None else q_meas
                     try:
+                        pose_rows = suffix
+                        if len(suffix) >= 2 and callable(getattr(praxis_pose_actions, "smooth_pose_chunk", None)):
+                            anchor_pose = comm_wire[-1] if comm_wire is not None and len(comm_wire) else None
+                            pose_rows = praxis_pose_actions.smooth_pose_chunk(suffix, anchor_pose=anchor_pose)
                         solved = (
                             praxis_pose_actions.actions(
-                                suffix, seed_q, matrix_policy=True, from_measured=(kept_len == 0)
+                                pose_rows, seed_q, matrix_policy=True, from_measured=(kept_len == 0)
                             )
-                            if len(suffix)
+                            if len(pose_rows)
                             else np.empty((0, 7), dtype=np.float32)
                         )
+                        if len(solved) >= 2 and callable(getattr(praxis_pose_actions, "smooth_trajectory", None)):
+                            solved = praxis_pose_actions.smooth_trajectory(
+                                solved, anchor=kept_prefix[-1] if kept_prefix is not None else None
+                            )
                         if len(solved) < len(suffix):
                             ik_truncated_chunks += 1
-                        new_plan = np.vstack([kept_prefix, solved]) if kept_prefix is not None else solved
-                        queued = [row for row in new_plan]
+                        if chunk_plan is not None:
+                            chunk_plan.add(solved, chunk_plan.slot)
+                        else:
+                            new_plan = np.vstack([kept_prefix, solved]) if kept_prefix is not None else solved
+                            queued = [row for row in new_plan]
                     except UnreachableToolPose:
                         ik_failures += 1
                 else:
@@ -1325,19 +1347,31 @@ def run_policy_simulation(
                 )
                 observed_since_predict += 1
 
-            q7_cmd = queued.pop(0) if queued else q_meas
+            if chunk_plan is not None:
+                q7_cmd = chunk_plan.pop()[1] if len(chunk_plan) else q_meas
+            else:
+                q7_cmd = queued.pop(0) if queued else q_meas
             # Apply the live rollout's 0.5 rad encoder-lead delta cap + joint limits.
             delta = np.clip(q7_cmd[:6] - q_meas[:6], -0.5, 0.5)
             q6_safe = np.clip(q_meas[:6] + delta, YAM_JOINT_MIN, YAM_JOINT_MAX)
             g_safe = float(np.clip(q7_cmd[6], 0.0, 1.0))
-            for k in range(6):
-                data.ctrl[k] = float(q6_safe[k])
             data.ctrl[6] = FINGER_MAX_Q * g_safe
             data.ctrl[7] = FINGER_MAX_Q * g_safe
             data.ctrl[8] = float(belt_speed_mps)
 
-            for _ in range(ctrl_steps):
-                mujoco.mj_step(model, data)
+            substeps = max(1, round(60.0 / hz))
+            steps_per_sub = max(1, ctrl_steps // substeps)
+            rem_steps = ctrl_steps
+            for sub_i in range(1, substeps + 1):
+                alpha = sub_i / substeps
+                q6_sub = q6_safe if prev_q6_safe is None else ((1.0 - alpha) * prev_q6_safe + alpha * q6_safe)
+                for k in range(6):
+                    data.ctrl[k] = float(q6_sub[k])
+                n_s = rem_steps if sub_i == substeps else min(steps_per_sub, rem_steps)
+                for _ in range(n_s):
+                    mujoco.mj_step(model, data)
+                rem_steps -= n_s
+            prev_q6_safe = q6_safe.copy()
 
             p_grasp = data.site_xpos[grasp_site_id]
             for bid in distractor_bids:

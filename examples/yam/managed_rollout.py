@@ -54,6 +54,7 @@ CHUNK_FUSION_DEFAULTS = {"dw05": "crossfade"}
 # plan's gripper for the next N slots (chunk_fusion.ChunkPlan hold_gripper_rows): one chunk, not the earliest of several, decides.
 HOLD_GRIPPER_ROWS = {"dw05": 4}
 PRAXIS_MAX_OBSERVED_ROWS = 19
+PRAXIS_COLD_START_ROWS = 21
 
 
 def default_chunk_fusion(family, committed):
@@ -212,6 +213,13 @@ def committed_enabled(family, args):
     A declared deployment always uses them (set once the session is open)."""
     if family == DECLARED_FAMILY:
         return bool(getattr(args, "committed_actions", False))
+    if getattr(args, "no_committed_actions", False):
+        return False
+    # Praxis-1's worker does not condition session.step(obs) on committed_actions; it applies post-hoc
+    # rtc.rebase_into_prefix + grip_crossfade, which overwrites rows 0..8 where praxis-1-holesaw-single-arm
+    # places its 0.90-1.00 red-case release pulse (crushing drop aperture to 0.14-0.28). Default off for it.
+    if getattr(args, "praxis_holesaw_single_arm", False) and not getattr(args, "committed_actions", False):
+        return False
     return family not in COMMITTED_ACTIONS_DEFAULT_OFF or bool(getattr(args, "committed_actions", False))
 
 
@@ -302,6 +310,10 @@ def rollout_joint_policy(host, identity, args):
         args.control_hz = (ISAAC_BIMANUAL_CONTROL_HZ if bimanual_layout and family == "isaac05"
                            else 30 if family in CONTROL_HZ_30_FAMILIES else 15)
     plan_rows = getattr(args, "plan_rows", None) or min(DEFAULT_PLAN_ROWS.get(family, checked_shape[0]), checked_shape[0])
+    if getattr(args, "plan_rows", None) is None and getattr(args, "praxis_holesaw_single_arm", False):
+        # Cold-start Praxis predicts 21 active rows (0..20) and repeats row 20 into rows 21..23; stop at 21
+        # so the rollout never executes or commits the 3 hold-padded freeze ticks.
+        plan_rows = min(PRAXIS_COLD_START_ROWS, checked_shape[0])
     if getattr(args, "plan_rows", None) is None and bimanual_layout and family == "isaac05":
         plan_rows = min(plan_rows, ISAAC_BIMANUAL_PLAN_ROWS)
     if plan_rows > checked_shape[0]:
@@ -325,7 +337,11 @@ def rollout_joint_policy(host, identity, args):
         raise SystemExit(f"--prefetch-lead-steps must be below the rollout plan length ({plan_rows})")
     committed = committed_enabled(family, args)
     if args.chunk_fusion is None:
-        args.chunk_fusion = default_chunk_fusion(family, committed)
+        args.chunk_fusion = (
+            "crossfade"
+            if not committed and (getattr(args, "praxis_holesaw_single_arm", False) or getattr(args, "no_committed_actions", False) and family == "praxis1")
+            else default_chunk_fusion(family, committed)
+        )
     if committed and (args.chunk_fusion != "splice" or lead_steps < 1):
         raise SystemExit("Committed actions are on: use --chunk-fusion splice and at least one prefetch lead step.")
     temporal_history = None
@@ -476,6 +492,7 @@ def rollout_joint_policy(host, identity, args):
                     stack.enter_context(run_recording.recording(
                         args, loop="managed", model=family, prompt=args.instruction, **settings)).attach(host.session)
                     try:
+                        praxis_single_arm_stateless = bool(getattr(args, "praxis_holesaw_single_arm", False))
                         rollout["run"](
                             env, host.session, mask, seconds=args.seconds, instruction=args.instruction,
                             shadow=args.shadow, lead_steps=lead_steps,
@@ -491,7 +508,7 @@ def rollout_joint_policy(host, identity, args):
                             trace=trace,
                             committed_actions=committed,
                             stream_observations=(declared.frame_stream if declared is not None
-                                                 else family in {"longwam", "praxis1"}),
+                                                 else (family in {"longwam", "praxis1"} and not praxis_single_arm_stateless)),
                             # Praxis encodes the window it is sent. With 20 or more observed frames between two predictions
                             # but fewer than a full 24, the Worker rebuilds the whole window at call time: 106-127 ms instead
                             # of 30 ms, whenever the count lands there (and on the second call of every run). 19 or fewer
@@ -500,6 +517,7 @@ def rollout_joint_policy(host, identity, args):
                             noise_seed=args.noise_seed,
                             predict_timeout=predict_timeout,
                             max_prediction_failures=max_prediction_failures,
+                            command_substeps=max(1, round(60 / args.control_hz)),
                         )
                     except KeyboardInterrupt:
                         pass
@@ -824,18 +842,17 @@ def main():
     settings.add_argument("--committed-actions", action="store_true",
                           help="condition predictions on the queued commands; needed only for the families in "
                                "COMMITTED_ACTIONS_DEFAULT_OFF, all others always do")
-    if family == DECLARED_FAMILY:
+    if family in {DECLARED_FAMILY, "praxis1"}:
         settings.add_argument("--no-committed-actions", action="store_true",
-                              help="declared deployments only: run without committed actions, for a Worker whose "
-                                   "plugin does not support them yet (temporary; the default stays on)")
+                              help="declared/praxis1 deployments: run without committed actions")
     settings.add_argument("--plan-rows", type=int,
                           help="rows of each chunk to execute before replanning (default: the family's, else the whole chunk)")
     settings.add_argument("--prefetch-lead-steps", type=int)
     # How successive action chunks are joined; chunk_fusion.py describes each mode.
     settings.add_argument("--chunk-fusion", choices=CHUNK_FUSION_MODES, default=None,
                           help="default: crossfade for dw05, splice otherwise (committed actions always splice)")
-    settings.add_argument("--fusion-rows", type=int, default=4,
-                          help="Ticks over which crossfade and rail move onto a new chunk")
+    settings.add_argument("--fusion-rows", type=int, default=None,
+                          help="Ticks over which crossfade and rail move onto a new chunk (default: 4, or 5 for single-arm Praxis)")
     settings.add_argument("--shadow", action="store_true")
     settings.add_argument("--predict-timeout", type=float, default=2.5,
                           help="per-request transport timeout in seconds during the live rollout (default: 2.5)")
@@ -878,8 +895,14 @@ def main():
         settings.error("--prefetch-lead-steps must be nonnegative")
     # Committed actions (RTC) need splice handoffs and at least one queued row.
     args.committed_actions = committed_enabled(family, args)
+    if args.fusion_rows is None:
+        args.fusion_rows = 5 if (args.praxis_holesaw_single_arm and not args.committed_actions) else 4
     if args.chunk_fusion is None:
-        args.chunk_fusion = default_chunk_fusion(family, args.committed_actions)
+        args.chunk_fusion = (
+            "crossfade"
+            if not args.committed_actions and (args.praxis_holesaw_single_arm or getattr(args, "no_committed_actions", False) and family == "praxis1")
+            else default_chunk_fusion(family, args.committed_actions)
+        )
     if target.soak_hours <= 0 and args.committed_actions and (
             args.chunk_fusion != "splice" or args.prefetch_lead_steps == 0):
         settings.error("committed actions are on: use --chunk-fusion splice and --prefetch-lead-steps of at least 1")

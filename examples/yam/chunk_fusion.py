@@ -120,10 +120,13 @@ class ChunkPlan:
 
     def _crossfade(self, chunk, stale):
         rows = chunk[stale:].copy()
-        ramp = min(self.blend_rows, len(self._queue), len(rows))
-        for k in range(ramp):
-            weight = (k + 1) / (ramp + 1)
-            rows[k, :-1] = (1 - weight) * self._queue[k][1][:-1] + weight * rows[k, :-1]
+        if self._queue or self._sent:
+            hold = self._queue[-1][1][:-1] if self._queue else self._sent[-1]
+            ramp = min(self.blend_rows, len(rows))
+            for k in range(ramp):
+                ref = self._queue[k][1][:-1] if k < len(self._queue) else hold
+                weight = (k + 1) / (ramp + 1)
+                rows[k, :-1] = (1 - weight) * ref + weight * rows[k, :-1]
         self._replace(rows, stale)
 
     def _ensemble(self, chunk, stale):

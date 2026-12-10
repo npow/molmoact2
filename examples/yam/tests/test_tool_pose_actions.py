@@ -228,3 +228,31 @@ class ToolPoseActionsTests(unittest.TestCase):
         np.testing.assert_array_equal(prefix, [command])
         with self.assertRaisesRegex(ValueError, "unreachable"):
             adapter.actions([unreachable], start)
+
+    def test_single_arm_holesaw_smoothing_suppresses_nyquist_checkerboard_and_preserves_gripper(self):
+        kwargs = dict(model_path=Path(__file__).resolve().parents[1] / "configs/yam_holesaw_kinematics.urdf",
+                      base_body="base", tool_body="grasp_site", joint_names=[f"joint{i}" for i in range(1, 7)],
+                      max_joint_step_rad=0.12)
+        adapter = HolesawSingleArmActions(**kwargs)
+        unregularized = HolesawSingleArmActions(**kwargs)
+        unregularized.step_regularization = 0.0
+        unregularized.rotation_smooth_passes = 0
+        unregularized.pose_smooth_passes = 0
+        unregularized.joint_smooth_passes = 0
+
+        q_start = np.array([-0.10, 1.75, 1.15, -0.55, -0.45, -1.20, 0.20], dtype=np.float32)
+        q_end = np.array([0.05, 1.45, 0.85, -0.35, -0.30, -0.95, 0.95], dtype=np.float32)
+        clean_joints = np.linspace(q_start, q_end, 16, dtype=np.float32)
+        noisy_rows = adapter.committed(clean_joints, matrix_policy=True).astype(np.float64)
+        # Inject a period-2 (7.5 Hz Nyquist) checkerboard like the unpatchified 4-frame action head produces.
+        alt = ((-1.0) ** np.arange(len(noisy_rows)))[:, None]
+        noisy_rows[:, :3] += alt * np.array([0.014, -0.009, 0.008])
+
+        raw_ik = unregularized.actions(noisy_rows, q_start, matrix_policy=True)
+        smooth_ik = adapter.smooth_trajectory(
+            adapter.actions(adapter.smooth_pose_chunk(noisy_rows), q_start, matrix_policy=True)
+        )
+        raw_jerk = float(np.max(np.abs(np.diff(raw_ik[:, :6], n=2, axis=0))))
+        smooth_jerk = float(np.max(np.abs(np.diff(smooth_ik[:, :6], n=2, axis=0))))
+        self.assertLess(smooth_jerk, 0.25 * raw_jerk)
+        np.testing.assert_allclose(smooth_ik[:, 6], clean_joints[:, 6], atol=1e-6)

@@ -604,3 +604,41 @@ def test_verne_commits_tool_poses_in_the_rows_its_worker_returns():
     np.testing.assert_allclose(solved[:, :6], queued[:, :6], atol=2e-3)
     np.testing.assert_allclose(solved[:, 6], queued[:, 6], atol=1e-6)
     assert ik.committed(queued).shape == (3, 13)  # the Praxis layout is unchanged
+
+
+def test_single_arm_praxis_defaults_to_crossfade_21_rows_without_worker_committed_rebase(tmp_path, monkeypatch):
+    def run(**extra):
+        saved = {}
+
+        class Stop(Exception):
+            pass
+
+        def save(path, settings):
+            saved.update(settings)
+            raise Stop
+
+        monkeypatch.chdir(YAM.parents[1])
+        monkeypatch.setattr("builtins.input", lambda _: "")
+        monkeypatch.setattr(managed_rollout, "record_settings", save)
+        args = SimpleNamespace(
+            policy_family="praxis1", control_hz=None, prefetch_lead_steps=None, plan_rows=None,
+            chunk_fusion=None, fusion_rows=5, shadow=False, instruction="go",
+            rrd=tmp_path / "run.rrd", deployment="d", seconds=30, noise_seed=None,
+            praxis_holesaw_single_arm=True, **extra,
+        )
+        with pytest.raises(Stop):
+            managed_rollout.rollout_joint_policy(
+                None, dict(IDENTITIES["praxis1"], camera_mapping={"top": "a", "left": "b"}), args
+            )
+        return saved
+
+    saved = run()
+    assert saved["committed_actions"] is False
+    assert saved["chunk_fusion"] == "crossfade"
+    assert saved["fusion_rows"] == 5
+    assert saved["plan_rows"] == 21
+    assert saved["prefetch_lead_steps"] == 6
+    # Explicit --committed-actions still opts back into splice + committed prefix.
+    opted_in = run(committed_actions=True)
+    assert opted_in["committed_actions"] is True
+    assert opted_in["chunk_fusion"] == "splice"

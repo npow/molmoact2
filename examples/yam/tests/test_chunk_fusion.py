@@ -329,3 +329,49 @@ def test_rollout_replans_if_the_safety_mask_changes_a_committed_command(monkeypa
                       lead_steps=4, committed_actions=True)
     assert session.requests[1][1].shape == (4, 7)
     assert session.requests[2][1] is None
+
+
+def test_crossfade_ramps_from_last_sent_target_even_when_queue_drained():
+    plan = ChunkPlan("crossfade", blend_rows=4)
+    plan.add(ramp(0.0, rows=4, step=0.0, gripper=0.1), 0)
+    sent = [plan.pop()[1] for _ in range(4)]  # queue is now empty, _sent[-1] holds 0.0
+    assert len(plan) == 0
+    plan.add(ramp(0.4, rows=8, step=0.0, gripper=0.95), 4)
+    after = np.array([row for _, row in drain(plan)])
+    # Instead of jumping 0.0 -> 0.4 in one tick, joints ramp [0.08, 0.16, 0.24, 0.32, 0.40, ...] while gripper opens at once.
+    np.testing.assert_allclose(after[:5, 0], [0.08, 0.16, 0.24, 0.32, 0.40], atol=1e-5)
+    np.testing.assert_allclose(after[:, 6], 0.95, atol=1e-6)
+    assert np.abs(np.diff(np.vstack([sent, after])[:, 0])).max() <= 0.08 + 1e-5
+
+
+def test_rollout_command_substeps_interpolate_arm_joints_and_preserve_immediate_gripper(monkeypatch):
+    rollout_loop = pytest.importorskip("rollout_loop")
+    monkeypatch.setattr(rollout_loop, "ThreadPoolExecutor", _InlinePredictor)
+    now = [0.0]
+
+    def fake_mono():
+        now[0] += 0.0005
+        return now[0]
+
+    def fake_sleep(sec):
+        now[0] += max(0.0, sec)
+
+    monkeypatch.setattr(rollout_loop.time, "monotonic", fake_mono)
+    monkeypatch.setattr(rollout_loop.time, "sleep", fake_sleep)
+
+    class GripSession(_Session):
+        def predict(self, *, cameras, state, instruction, episode_start, committed_actions=None, **sensors):
+            chunk = np.tile(np.asarray(state, dtype=np.float32), (16, 1))
+            chunk[:, :6] = (0.04 * (np.arange(16) + 1))[:, None]
+            chunk[:, 6] = np.where(np.arange(16) >= 1, 0.9, 0.1)
+            return SimpleNamespace(actions=chunk)
+
+    env = _Env()
+    rollout_loop.run(env, GripSession(), _Mask(), seconds=0.2, instruction="go", shadow=False,
+                      camera_bindings={"top": "front_camera_rgb"}, history_offsets=(),
+                      chunk_fusion="crossfade", lead_steps=4, control_hz=15, command_substeps=4)
+    cmds = np.array(env.commands)
+    # Tick 0 sends 1 command (0.04, grip=0.1); Tick 1 sends 4 substeps [0.05, 0.06, 0.07, 0.08] all with grip=0.9!
+    assert len(cmds) >= 5
+    np.testing.assert_allclose(cmds[1:5, 0], [0.05, 0.06, 0.07, 0.08], atol=1e-5)
+    np.testing.assert_allclose(cmds[1:5, 6], 0.9, atol=1e-6)

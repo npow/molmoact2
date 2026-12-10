@@ -124,12 +124,20 @@ def checked_chunk(session, cameras, state, instruction, *, episode_start, action
                     if len(kept) and (hasattr(pose_actions, "first_row_max_step_rad") or hasattr(pose_actions, "kinematics"))
                     else {}
                 )
+                smooth_poses = getattr(pose_actions, "smooth_pose_chunk", None)
+                pose_rows = suffix
+                if callable(smooth_poses) and len(suffix) >= 2:
+                    anchor_pose = executed_actions[-1] if len(kept) and committed_actions is not None else None
+                    pose_rows = smooth_poses(suffix, anchor_pose=anchor_pose)
                 solved = pose_actions.actions(
-                    suffix,
+                    pose_rows,
                     kept[-1] if len(kept) else state,
                     matrix_policy=matrix_policy,
                     **from_meas_kw,
                 )
+                smooth_joints = getattr(pose_actions, "smooth_trajectory", None)
+                if callable(smooth_joints) and len(solved) >= 2:
+                    solved = smooth_joints(solved, anchor=kept[-1] if len(kept) else None)
                 chunk = np.concatenate((kept, solved))
                 if len(solved) < len(suffix):
                     print(f"[{model_label.lower()}] Tool IK kept {len(chunk)} of {len(kept) + len(suffix)} rows.",
@@ -363,13 +371,16 @@ def run(env, session, mask, *, seconds, instruction, shadow, lead_steps=8,
         timestamp_observations=False, max_plan_rows=None, temporal_history=None, trace=None,
         state_padding=None, chunk_fusion="splice", fusion_rows=4, committed_actions=False,
         stream_observations=False, noise_seed=None, max_observed_rows=None, hold_gripper_rows=0,
-        predict_timeout=None, max_prediction_failures=0):
+        predict_timeout=None, max_prediction_failures=0, command_substeps=1):
     if committed_actions and (chunk_fusion != "splice" or lead_steps < 1):
         raise ValueError("Committed actions require splice and at least one prefetch lead step")
+    if command_substeps < 1:
+        raise ValueError("command_substeps must be at least 1")
     period = 1 / control_hz
     history_size = 1 - min(history_offsets, default=0)
     history = deque(maxlen=history_size)
     pending = ChunkPlan(chunk_fusion, blend_rows=fusion_rows, hold_gripper_rows=hold_gripper_rows)
+    last_command = None
     request_slot = 0
     future = None
     active_prediction = 0
@@ -577,6 +588,7 @@ def run(env, session, mask, *, seconds, instruction, shadow, lead_steps=8,
 
             next_tick += period
             row = command = row_index = tick_ms = None
+            substep_prev = None
             if pending and time.monotonic() < deadline:
                 row_index, row = pending.pop()
                 if not shadow:
@@ -584,7 +596,17 @@ def run(env, session, mask, *, seconds, instruction, shadow, lead_steps=8,
                     target = measured.copy()
                     target[:7] = row
                     command = mask.command_target(target, measured)
-                    env.step_command_only(command, wait=False)
+                    if command_substeps > 1 and last_command is not None:
+                        substep_prev = last_command.copy()
+                        first_sub = command.copy()
+                        alpha = 1.0 / command_substeps
+                        first_sub[:6] = (1.0 - alpha) * substep_prev[:6] + alpha * command[:6]
+                        if len(first_sub) >= 14:
+                            first_sub[7:13] = (1.0 - alpha) * substep_prev[7:13] + alpha * command[7:13]
+                        env.step_command_only(first_sub, wait=False)
+                    else:
+                        env.step_command_only(command, wait=False)
+                    last_command = command.copy()
                     recorder.commanded(tick, command, chunk=active_prediction, row=row_index,
                                        clipped=not np.allclose(command[:7], row, rtol=0, atol=1e-6))
                     if committed_actions and future is not None and submitted_with:
@@ -623,6 +645,28 @@ def run(env, session, mask, *, seconds, instruction, shadow, lead_steps=8,
                 trace.tick(measured, row, command, active_prediction, row_index,
                            holding=row is None and future is not None, tick_ms=tick_ms)
             now = time.monotonic()
+            if substep_prev is not None and command is not None:
+                remaining = (next_tick - 0.003) - now
+                if remaining <= 0.004:
+                    env.step_command_only(command, wait=False)
+                else:
+                    sub_dt = remaining / (command_substeps - 1)
+                    sub_start = now
+                    for step_idx in range(2, command_substeps + 1):
+                        due = sub_start + (step_idx - 1) * sub_dt
+                        wait_s = due - time.monotonic()
+                        if wait_s > 0:
+                            time.sleep(wait_s)
+                        if step_idx == command_substeps:
+                            env.step_command_only(command, wait=False)
+                        else:
+                            alpha = step_idx / command_substeps
+                            interp = command.copy()
+                            interp[:6] = (1.0 - alpha) * substep_prev[:6] + alpha * command[:6]
+                            if len(interp) >= 14:
+                                interp[7:13] = (1.0 - alpha) * substep_prev[7:13] + alpha * command[7:13]
+                            env.step_command_only(interp, wait=False)
+                now = time.monotonic()
             if now > next_tick:
                 next_tick = now
             time.sleep(max(0, next_tick - now))

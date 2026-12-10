@@ -31,6 +31,13 @@ class ToolPoseActions:
     gimbal_lever_threshold = 0.068
     gimbal_stiffness_m = 1.9
     gimbal_pitch_floor = -0.06
+    # Optional per-step joint-displacement damping ||q - start|| inside ``_damped_solve`` (falls back to the
+    # unregularized solve when needed so reachability never shrinks), and zero-phase [0.25, 0.50, 0.25] binomial
+    # smoothing passes for noisy unpatchified action chunks.
+    step_regularization = 0.0
+    rotation_smooth_passes = 0
+    pose_smooth_passes = 0
+    joint_smooth_passes = 0
 
     def __init__(self, *, model_path, base_body, tool_body, joint_names, max_joint_step_rad):
         import mujoco
@@ -151,7 +158,7 @@ class ToolPoseActions:
         return float(w0), float(w3)
 
     def _damped_solve(self, data, target_position, target_rotation, start, lower, upper, start_error=None,
-                      *, first_jacobian=None, gimbal_weights=(0.0, 0.0)):
+                      *, first_jacobian=None, gimbal_weights=(0.0, 0.0), step_weight=0.0):
         """Levenberg-Marquardt with an analytic Jacobian, inside the joint box; None when it does not converge.
 
         Same residual and acceptance as the ``least_squares`` fallback in ``_solve``, which handles every
@@ -163,6 +170,7 @@ class ToolPoseActions:
         sub_accept = sub_norm * sub_norm
         scale = np.r_[np.full(3, 1 / position_tolerance), np.full(3, 1 / rotation_tolerance)]
         w0, w3 = gimbal_weights
+        ws2 = float(step_weight * step_weight) if step_weight > 0 else 0.0
         q0_ref = float(np.clip(0.0, lower[0], upper[0])) if w0 > 0 else 0.0
         q3_ref = float(np.clip(self.gimbal_pitch_floor, lower[3], upper[3])) if w3 > 0 else 0.0
 
@@ -175,6 +183,9 @@ class ToolPoseActions:
 
         def objective(err, q):
             val = float(err @ err)
+            if ws2 > 0:
+                dq = q - start
+                val += ws2 * float(dq @ dq)
             if w0 > 0:
                 r0 = w0 * (q[0] - q0_ref)
                 val += r0 * r0
@@ -192,7 +203,7 @@ class ToolPoseActions:
         kinematics_current = True  # residual(start) was the last pose evaluated, here or in ``_solve``
         damping = 1e-2
         for iter_idx in range(25):
-            if w0 <= 0 and converged(error, 0.01, 0.01):
+            if w0 <= 0 and ws2 <= 0 and converged(error, 0.01, 0.01):
                 break
             if iter_idx == 0 and first_jacobian is not None and kinematics_current:
                 position, angular = first_jacobian
@@ -200,6 +211,8 @@ class ToolPoseActions:
                 position, angular = self._jacobian(data, joints, kinematics_current)
             jacobian = -np.vstack((position, angular)) * scale[:, None]
             gradient = jacobian.T @ error
+            if ws2 > 0:
+                gradient = gradient + ws2 * (joints - start)
             sub_stop_droop = w3 > 0 and joints[3] < q3_ref
             if w0 > 0:
                 gradient[0] += w0 * w0 * (joints[0] - q0_ref)
@@ -210,6 +223,8 @@ class ToolPoseActions:
                 break
             sub_j, sub_g = jacobian[:, free], gradient[free]
             normal = sub_j.T @ sub_j
+            if ws2 > 0:
+                normal.flat[::len(sub_g) + 1] += ws2
             if w0 > 0:
                 free_idx = np.flatnonzero(free)
                 if free[0]:
@@ -261,12 +276,19 @@ class ToolPoseActions:
             return joints
         first_jac = self._jacobian(data, joints, True)
         w0, w3 = self._gimbal_weights(first_jac[0], first_jac[1], joints)
-        if w0 > 0:
+        ws = float(self.step_regularization)
+        if w0 > 0 or ws > 0:
             damped = self._damped_solve(data, target_position, target_rotation, joints, lower, upper, error,
-                                        first_jacobian=first_jac, gimbal_weights=(w0, w3))
+                                        first_jacobian=first_jac, gimbal_weights=(w0, w3), step_weight=ws)
             if damped is not None:
                 return damped
             error = residual(joints)
+            if w0 > 0 and ws > 0:
+                gimbal_only = self._damped_solve(data, target_position, target_rotation, joints, lower, upper, error,
+                                                 first_jacobian=first_jac, gimbal_weights=(w0, w3))
+                if gimbal_only is not None:
+                    return gimbal_only
+                error = residual(joints)
         fast = self._damped_solve(data, target_position, target_rotation, joints, lower, upper, error,
                                   first_jacobian=first_jac)
         if fast is not None:
@@ -284,6 +306,74 @@ class ToolPoseActions:
             return result.x
         raise UnreachableToolPose("Tool target is unreachable within the configured joint limits and step bound")
 
+    @staticmethod
+    def _orthonormalize_rows(flat9):
+        r0 = flat9[:, 0:3].copy()
+        norms0 = np.linalg.norm(r0, axis=1, keepdims=True)
+        if np.any(norms0 < 1e-6):
+            return None
+        r0 /= norms0
+        r1 = flat9[:, 3:6].copy()
+        r1 -= r0 * np.sum(r0 * r1, axis=1, keepdims=True)
+        norms1 = np.linalg.norm(r1, axis=1, keepdims=True)
+        if np.any(norms1 < 1e-6):
+            return None
+        r1 /= norms1
+        return np.stack((r0, r1, np.cross(r0, r1)), axis=1)
+
+    def smooth_pose_chunk(self, rows, *, anchor_pose=None):
+        """Zero-phase [0.25, 0.50, 0.25] SE(3) filter for unpatchified matrix-pose chunks (gripper untouched)."""
+        passes = int(self.pose_smooth_passes)
+        arr = np.asarray(rows, dtype=np.float64)
+        if passes <= 0 or arr.ndim != 2 or len(arr) < 2 or arr.shape[1] != 13 or not np.isfinite(arr).all():
+            return rows
+        matrices = arr[:, 3:12].reshape(-1, 3, 3)
+        bad = (np.linalg.det(matrices) <= 0) | (
+            np.abs(matrices @ matrices.transpose(0, 2, 1) - np.eye(3)).max((1, 2)) > 0.05
+        )
+        if bad.any():
+            return rows
+        mats = self._orthonormalize_rows(arr[:, 3:12])
+        if mats is None:
+            return rows
+        pos = arr[:, :3].copy()
+        anchor_pos = anchor_rot = None
+        if anchor_pose is not None:
+            anchor_arr = np.asarray(anchor_pose, dtype=np.float64).reshape(1, 13)
+            anchor_mats = self._orthonormalize_rows(anchor_arr[:, 3:12])
+            if anchor_mats is not None:
+                anchor_pos, anchor_rot = anchor_arr[0, :3], anchor_mats[0]
+        for p in range(passes):
+            p_left = anchor_pos if (p == 0 and anchor_pos is not None) else (2.0 * pos[0] - pos[1])
+            p_pad = np.vstack((p_left[None], pos, pos[-1:]))
+            pos = 0.25 * p_pad[:-2] + 0.50 * p_pad[1:-1] + 0.25 * p_pad[2:]
+            r_left = anchor_rot[None] if (p == 0 and anchor_rot is not None) else mats[:1]
+            r_pad = np.concatenate((r_left, mats, mats[-1:]), axis=0)
+            blended = self._orthonormalize_rows((0.25 * r_pad[:-2] + 0.50 * r_pad[1:-1] + 0.25 * r_pad[2:]).reshape(len(arr), 9))
+            if blended is None:
+                break
+            mats = blended
+        out = arr.copy()
+        out[:, :3] = pos
+        out[:, 3:12] = mats.reshape(len(arr), 9)
+        return out.astype(np.asarray(rows).dtype, copy=False)
+
+    def smooth_trajectory(self, solved, *, anchor=None):
+        """Zero-phase [0.25, 0.50, 0.25] joint-space filter within joint limits (gripper untouched)."""
+        passes = int(self.joint_smooth_passes)
+        arr = np.asarray(solved)
+        if passes <= 0 or arr.ndim != 2 or len(arr) < 2 or arr.shape[1] < 6:
+            return solved
+        out = arr.copy()
+        q = out[:, :6].astype(np.float64)
+        anchor_q = None if anchor is None else np.asarray(anchor, dtype=np.float64)[:6]
+        for p in range(passes):
+            left = anchor_q if (p == 0 and anchor_q is not None) else (2.0 * q[0] - q[1])
+            pad = np.vstack((left[None], q, q[-1:]))
+            q = np.clip(0.25 * pad[:-2] + 0.50 * pad[1:-1] + 0.25 * pad[2:], self.lower, self.upper)
+        out[:, :6] = q.astype(out.dtype)
+        return out
+
     def actions(self, rows, joint_state, *, matrix_policy=False, from_measured=True):
         rows = np.asarray(rows, dtype=np.float64)
         width = 13 if matrix_policy else 10
@@ -297,6 +387,18 @@ class ToolPoseActions:
             bad = (np.linalg.det(matrices) <= 0) | (np.abs(matrices @ matrices.transpose(0, 2, 1) - np.eye(3)).max((1, 2)) > 0.05)
             if bad.any():
                 raise ValueError(f"Invalid rotation matrix in tool action row {int(np.argmax(bad))}")
+            rot_passes = int(self.rotation_smooth_passes)
+            if rot_passes > 0 and len(rows) >= 2 and np.all((rows[:, -1] >= 0) & (rows[:, -1] <= 1)):
+                mats = self._orthonormalize_rows(rows[:, 3:12])
+                if mats is not None:
+                    for _ in range(rot_passes):
+                        pad = np.concatenate((mats[:1], mats, mats[-1:]), axis=0)
+                        blended = self._orthonormalize_rows((0.25 * pad[:-2] + 0.50 * pad[1:-1] + 0.25 * pad[2:]).reshape(len(rows), 9))
+                        if blended is None:
+                            break
+                        mats = blended
+                    rows = rows.copy()
+                    rows[:, 3:12] = mats.reshape(len(rows), 9)
         for i, row in enumerate(rows):
             gripper = 1.0 - row[-1] if matrix_policy else row[-1]
             first, second = row[3:6].copy(), row[6:9].copy()
@@ -423,6 +525,14 @@ class HolesawSingleArmActions(ToolPoseActions):
     # 22.7 rows (67 whole), position error p95 0.2 mm, max 3.4 mm, and rotation error p95 0.12 rad, max 0.19 rad: the
     # solve now gives up orientation, not position.
     rotation_tolerance = 0.1
+    # The single-arm checkpoint unpatches 4 action frames per token from a randomly initialized head and exhibits a
+    # period-2 (7.5 Hz Nyquist) checkerboard in xyz/R (~15 mm, ~6 deg per row) that whipped wrist/elbow joints at
+    # +/-0.20 rad. Two zero-phase [0.25, 0.50, 0.25] passes plus step regularization cut 15 Hz joint jerk 7x and
+    # velocity sign-flips from 46% to 12% while solving 46/47 recorded chunks whole.
+    step_regularization = 4.0
+    rotation_smooth_passes = 2
+    pose_smooth_passes = 2
+    joint_smooth_passes = 2
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -446,6 +556,15 @@ class HolesawRecipeBimanualActions(HolesawSingleArmActions):
         self._mj.mju_quat2Mat(matrix, self.parked_state[3:7].astype(np.float64))
         parked = np.r_[self.parked_state[:3], matrix, self.parked_state[-1]].astype(np.float32)
         return np.column_stack((working, np.broadcast_to(parked, (len(working), 13))))
+
+    def smooth_pose_chunk(self, rows, *, anchor_pose=None):
+        arr = np.asarray(rows)
+        if arr.ndim != 2 or arr.shape[1] != 26 or len(arr) < 2:
+            return rows
+        left_anchor = None if anchor_pose is None else np.asarray(anchor_pose)[:13]
+        out = arr.copy()
+        out[:, :13] = super().smooth_pose_chunk(arr[:, :13], anchor_pose=left_anchor)
+        return out
 
     def actions(self, rows, joint_state, *, matrix_policy=True, from_measured=True):
         rows = np.asarray(rows)
