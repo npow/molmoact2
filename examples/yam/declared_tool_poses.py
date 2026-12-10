@@ -109,7 +109,8 @@ def _description(digest, descriptions):
 
 def tool_kinematics(frame, *, descriptions, joint_names, max_joint_step_rad, first_row_max_step_rad=None,
                     joint_limit_margin_rad=0.0, accept_norm=None, sub_stop_accept_norm=None,
-                    rotation_tolerance=None, step_regularization=0.0, joint_smooth_passes=0,
+                    rotation_tolerance=None, step_regularization=0.0, pose_smooth_passes=0,
+                    joint_smooth_passes=0, grasp_close_dwell_s=0.0, control_hz=15.0,
                     joint_bounds=None):
     """``ToolPoseActions`` whose tool body is exactly the declared tool frame.
 
@@ -143,7 +144,8 @@ def tool_kinematics(frame, *, descriptions, joint_names, max_joint_step_rad, fir
         file.write(ET.tostring(root))
     try:
         kinematics = ToolPoseActions(model_path=file.name, base_body=frame["base_link"], tool_body=_TOOL_BODY,
-                                     joint_names=joint_names, max_joint_step_rad=max_joint_step_rad)
+                                     joint_names=joint_names, max_joint_step_rad=max_joint_step_rad,
+                                     control_hz=control_hz)
         kinematics.first_row_max_step_rad = first_row_max_step_rad
         if accept_norm is not None:  # a solve is accepted within this many position/rotation tolerances
             kinematics.accept_norm = accept_norm
@@ -152,7 +154,9 @@ def tool_kinematics(frame, *, descriptions, joint_names, max_joint_step_rad, fir
         if rotation_tolerance is not None:
             kinematics.rotation_tolerance = float(rotation_tolerance)
         kinematics.step_regularization = float(step_regularization)
+        kinematics.pose_smooth_passes = int(pose_smooth_passes)
         kinematics.joint_smooth_passes = int(joint_smooth_passes)
+        kinematics.grasp_close_dwell_s = float(grasp_close_dwell_s)
         if joint_bounds:
             name_to_idx = {name: idx for idx, name in enumerate(joint_names)}
             for name, (low, high) in joint_bounds.items():
@@ -169,7 +173,7 @@ def tool_kinematics(frame, *, descriptions, joint_names, max_joint_step_rad, fir
         Path(file.name).unlink()
 
 
-def guard_forward_workspace(canonical, bounds):
+def guard_forward_workspace(canonical, bounds, *, forward_sign=-1.0):
     """Project out-of-sector / behind-column canonical ``(N, 10)`` tool poses into a cell's safe sector."""
     if not bounds:
         return canonical
@@ -181,6 +185,7 @@ def guard_forward_workspace(canonical, bounds):
     azimuth = bounds.get("azimuth_bounds")  # (theta_min, theta_max)
     min_r = float(bounds.get("azimuth_min_radius", 0.065))
     heading_slack = float(bounds.get("heading_slack_rad", 0.30))
+    sign = float(bounds.get("forward_z_sign", forward_sign))
 
     for i in range(len(out)):
         x, y, z = pos[i]
@@ -199,7 +204,7 @@ def guard_forward_workspace(canonical, bounds):
                 if abs(theta_c - theta) > 1e-6:
                     x = r_xy * math.cos(theta_c)
                     y = r_xy * math.sin(theta_c)
-            fwd_x, fwd_y = -rots[i, 0, 2], -rots[i, 1, 2]
+            fwd_x, fwd_y = sign * rots[i, 0, 2], sign * rots[i, 1, 2]
             fwd_h = math.hypot(fwd_x, fwd_y)
             if fwd_h > 0.25:
                 psi = math.atan2(fwd_y, fwd_x)
@@ -227,7 +232,8 @@ class DeclaredToolPoses:
     def __init__(self, semantics, *, state_dim, action_shape, descriptions, joint_names, max_joint_step_rad,
                  first_row_max_step_rad=None, joint_limit_margin_rad=0.0, accept_norm=None,
                  sub_stop_accept_norm=None, rotation_tolerance=None, step_regularization=0.0,
-                 joint_smooth_passes=0, joint_bounds=None, workspace_bounds=None, group=None,
+                 pose_smooth_passes=0, joint_smooth_passes=0, grasp_close_dwell_s=0.0,
+                 joint_bounds=None, workspace_bounds=None, group=None,
                  robot_gripper=(1.0, 0.0),
                  gripper_tolerance=0.0):
         if not isinstance(semantics, dict):
@@ -260,6 +266,11 @@ class DeclaredToolPoses:
         self.tool = next(iter(tools))
         self.tool_frame = semantics["tools"][self.tool]
         self.workspace_bounds = dict(workspace_bounds) if workspace_bounds is not None else None
+        rate = semantics.get("control_rate_hz")
+        if not isinstance(rate, (int, float)) or isinstance(rate, bool) or rate <= 0:
+            raise ValueError("the declaration needs the control_rate_hz its rows were trained at")
+        #: Declared facts the rollout loop follows: the rate one row was trained at, and the extra inputs.
+        self.control_rate_hz = float(rate)
         self.kinematics = tool_kinematics(self.tool_frame, descriptions=descriptions, joint_names=joint_names,
                                           max_joint_step_rad=max_joint_step_rad,
                                           first_row_max_step_rad=first_row_max_step_rad,
@@ -267,13 +278,14 @@ class DeclaredToolPoses:
                                           sub_stop_accept_norm=sub_stop_accept_norm,
                                           rotation_tolerance=rotation_tolerance,
                                           step_regularization=step_regularization,
+                                          pose_smooth_passes=pose_smooth_passes,
                                           joint_smooth_passes=joint_smooth_passes,
+                                          grasp_close_dwell_s=grasp_close_dwell_s,
+                                          control_hz=self.control_rate_hz,
                                           joint_bounds=joint_bounds)
-        rate = semantics.get("control_rate_hz")
-        if not isinstance(rate, (int, float)) or isinstance(rate, bool) or rate <= 0:
-            raise ValueError("the declaration needs the control_rate_hz its rows were trained at")
-        #: Declared facts the rollout loop follows: the rate one row was trained at, and the extra inputs.
-        self.control_rate_hz = float(rate)
+        d0 = self.kinematics._mj.MjData(self.kinematics.model)
+        _, home_rot = self.kinematics._pose(d0, np.zeros(len(joint_names)))
+        self._forward_z_sign = -1.0 if float(home_rot[0, 2]) < 0.0 else 1.0
         self.episode_time = semantics.get("episode_time") is True
         self.frame_stream = semantics.get("frame_stream") is True
         self.robot_gripper = tuple(float(v) for v in robot_gripper)
@@ -362,8 +374,9 @@ class DeclaredToolPoses:
                 canonical[:, 3:9] = decode_rotations(values, segment["encoding"])[:, :2].reshape(-1, 6)
             else:
                 canonical[:, 9] = self._to_robot_aperture(values[:, 0], segment)
+        canonical = self.kinematics.smooth_pose_chunk(canonical)
         if self.workspace_bounds is not None:
-            canonical = guard_forward_workspace(canonical, self.workspace_bounds)
+            canonical = guard_forward_workspace(canonical, self.workspace_bounds, forward_sign=self._forward_z_sign)
         return self.kinematics.actions(canonical, joint_state, matrix_policy=False, from_measured=from_measured)
 
     def smooth_trajectory(self, solved, *, anchor=None):

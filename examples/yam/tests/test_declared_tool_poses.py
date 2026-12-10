@@ -524,3 +524,42 @@ def test_ee50_stage_404_inspect_falls_back_to_bundled_semantics_and_auto_crossfa
     assert seen["fam"] == managed_rollout.DECLARED_FAMILY
     assert seen["committed_actions"] is False and seen["ca"] is False
     assert (seen["fusion"], seen["frows"]) == ("crossfade", 6)
+
+
+def test_holesaw_declared_poses_applies_conveyor_nyquist_filter_and_belt_trough_dwell_to_verne_30hz():
+    import json
+    import managed_rollout
+
+    verne_sem = json.loads((CONFIGS / "verne_holesaw_semantics.json").read_text())
+    identity = dict(state_dim=17, action_dim=30, action_horizon=32)
+    poses = managed_rollout.holesaw_declared_poses(verne_sem, identity)
+    ee50_poses = managed_rollout.holesaw_declared_poses(FLUX_EE50, dict(state_dim=7, action_dim=10, action_horizon=32))
+    assert poses._forward_z_sign == 1.0 and ee50_poses._forward_z_sign == -1.0
+    assert poses.kinematics.pose_smooth_passes == 1
+    assert poses.kinematics.grasp_close_dwell_s == pytest.approx(0.20)
+    assert poses.kinematics._effective_dwell_rows() == 6
+
+    # Build a physically reachable belt grasp dive via FK where jaws close at row 8 and the unconditioned
+    # chunk prematurely lifts by ~85 mm across rows 9..14 while closing.
+    hover_q = np.array([0.05, 1.85, 1.50, -0.50, 0.0, 0.0, 1.0], dtype=np.float64)
+    trough_q = np.array([0.05, 2.20, 1.50, -0.50, 0.0, 0.0, 0.0], dtype=np.float64)
+    lift_q = np.array([0.05, 2.00, 1.50, -0.50, 0.0, 0.0, 0.0], dtype=np.float64)
+    joint_traj = np.vstack([
+        np.linspace(hover_q, trough_q, 9),
+        np.linspace(lift_q, hover_q, 23),
+    ])
+    joint_traj[:8, 6] = 1.0
+    joint_traj[8:, 6] = 0.0
+    wire = poses.committed(joint_traj)
+    assert wire.shape == (32, 30)
+    raw_pos, _ = poses._poses(joint_traj)
+    assert float(raw_pos[8, 2]) < 0.020
+    assert float(raw_pos[9, 2]) - float(raw_pos[8, 2]) > 0.060
+
+    solved = poses.actions(wire, hover_q)
+    assert solved.shape == (32, 7)
+    fk_pos, _ = poses._poses(solved)
+    # Rows 8..14 (6-tick = 200 ms dwell at 30 Hz) hold flat at the smoothed trough instead of lifting to raw_pos[9:].
+    np.testing.assert_allclose(fk_pos[8:15, 2], fk_pos[8, 2], atol=1e-3)
+    assert np.max(fk_pos[8:15, 2]) < float(raw_pos[9, 2]) - 0.050
+

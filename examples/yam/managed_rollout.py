@@ -182,6 +182,7 @@ HOLESAW_LEFT_WORKSPACE_BOUNDS = {
 def holesaw_declared_poses(semantics, identity):
     """Build ``DeclaredToolPoses`` configured for smooth, pole-safe left-arm execution on the Holesaw rig."""
     from declared_tool_poses import DeclaredToolPoses
+    from tool_pose_actions import ConveyorToolPoseMixin
 
     return DeclaredToolPoses(
         semantics,
@@ -194,15 +195,18 @@ def holesaw_declared_poses(semantics, identity):
         # At the home mechanical stop (joint2 = 0 on the follower), the GELLO leader arm in the Holesaw demos
         # rests down to joint2 = -0.37 rad (~21 mm below the follower's -0.05 rad bound); accept_norm=10 and
         # sub_stop_accept_norm=12 let sub-stop poses project cleanly onto joint2 = -0.05 rad while interior
-        # poses solve to sub-mm accuracy. step_regularization=3.5 + 1 joint smoothing pass suppress branch flips.
-        max_joint_step_rad=0.16,
-        first_row_max_step_rad=1.0,
+        # poses solve to sub-mm accuracy. Shares ConveyorToolPoseMixin's SE(3) Nyquist filter + 200 ms belt
+        # grasp-trough dwell so all declared tool-pose conveyor policies (FLUX EE-50, Verne 30 Hz) inherit it.
+        max_joint_step_rad=ConveyorToolPoseMixin.step_floor_rad,
+        first_row_max_step_rad=ConveyorToolPoseMixin.first_row_max_step_rad,
         joint_limit_margin_rad=0.05,
         accept_norm=10.0,
         sub_stop_accept_norm=12.0,
         rotation_tolerance=0.04,
-        step_regularization=3.5,
-        joint_smooth_passes=1,
+        step_regularization=ConveyorToolPoseMixin.step_regularization,
+        pose_smooth_passes=ConveyorToolPoseMixin.pose_smooth_passes,
+        joint_smooth_passes=ConveyorToolPoseMixin.joint_smooth_passes,
+        grasp_close_dwell_s=ConveyorToolPoseMixin.grasp_close_dwell_s,
         joint_bounds=HOLESAW_LEFT_JOINT_BOUNDS,
         workspace_bounds=HOLESAW_LEFT_WORKSPACE_BOUNDS,
     )
