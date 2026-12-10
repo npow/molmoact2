@@ -256,3 +256,25 @@ class ToolPoseActionsTests(unittest.TestCase):
         smooth_jerk = float(np.max(np.abs(np.diff(smooth_ik[:, :6], n=2, axis=0))))
         self.assertLess(smooth_jerk, 0.25 * raw_jerk)
         np.testing.assert_allclose(smooth_ik[:, 6], clean_joints[:, 6], atol=1e-6)
+
+    def test_holesaw_single_arm_holds_grasp_trough_depth_while_jaws_close(self):
+        adapter = HolesawSingleArmActions(
+            model_path=Path(__file__).resolve().parents[1] / "configs" / "yam_holesaw_kinematics.urdf",
+            base_body="base",
+            tool_body="grasp_site",
+            joint_names=[f"joint{i}" for i in range(1, 7)],
+            max_joint_step_rad=0.12,
+        )
+        q_hover = np.array([0.05, 2.05, 1.25, -0.30, -0.45, -1.10, 0.95], dtype=np.float32)
+        base_row = adapter.committed(q_hover[None], matrix_policy=True)[0].astype(np.float64)
+        rows = np.tile(base_row, (16, 1))
+        # V-dive down to z = -27 mm at row 8 where gripper closes, then immediate upward pull to +30 mm at row 11.
+        rows[:, 2] = [0.05, 0.03, 0.01, -0.005, -0.015, -0.022, -0.026, -0.027,
+                      -0.025, -0.005, 0.015, 0.030, 0.045, 0.060, 0.075, 0.085]
+        rows[:, 12] = [0.05] * 7 + [0.40, 0.85, 0.98, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99]  # raw closed = 1 - open
+
+        conditioned = adapter.smooth_pose_chunk(rows)
+        # Rows 8..11 (during the 200 ms physical jaw closure) keep the grasp trough instead of lifting early.
+        self.assertLessEqual(float(np.max(conditioned[8:12, 2])), -0.024)
+        # Later lift rows still rise normally.
+        self.assertGreater(float(conditioned[-1, 2]), 0.070)

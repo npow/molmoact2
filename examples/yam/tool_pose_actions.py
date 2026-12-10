@@ -527,16 +527,39 @@ class HolesawSingleArmActions(ToolPoseActions):
     rotation_tolerance = 0.1
     # The single-arm checkpoint unpatches 4 action frames per token from a randomly initialized head and exhibits a
     # period-2 (7.5 Hz Nyquist) checkerboard in xyz/R (~15 mm, ~6 deg per row) that whipped wrist/elbow joints at
-    # +/-0.20 rad. Two zero-phase [0.25, 0.50, 0.25] passes plus step regularization cut 15 Hz joint jerk 7x and
-    # velocity sign-flips from 46% to 12% while solving 46/47 recorded chunks whole.
+    # +/-0.20 rad. One [0.25, 0.50, 0.25] pass already has an exact transfer zero H(pi) = 0 at the 7.5 Hz Nyquist
+    # checkerboard without over-rounding V-shaped belt grasp dives (4 cascaded passes shaved 7-11 mm off z_min).
+    # In addition, holding z at the grasp trough for ``grasp_close_dwell_rows`` (3 ticks = 200 ms at 15 Hz) when the
+    # gripper closes near the belt lets the linear_4310 jaws clamp around the hole saw's cylindrical wall instead of
+    # lifting 15-20 mm while the jaws are still closing (which pinched only the top rim and flung saws away).
     step_regularization = 4.0
-    rotation_smooth_passes = 2
-    pose_smooth_passes = 2
-    joint_smooth_passes = 2
+    rotation_smooth_passes = 1
+    pose_smooth_passes = 1
+    joint_smooth_passes = 1
+    grasp_close_dwell_rows = 3
+    grasp_close_z_ceiling = 0.035
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.max_step = max(self.max_step, self.step_floor_rad)
+
+    def smooth_pose_chunk(self, rows, *, anchor_pose=None):
+        smoothed = super().smooth_pose_chunk(rows, anchor_pose=anchor_pose)
+        dwell = int(self.grasp_close_dwell_rows)
+        arr = np.asarray(smoothed, dtype=np.float64)
+        if dwell <= 0 or arr.ndim != 2 or len(arr) < 2 or arr.shape[1] != 13:
+            return smoothed
+        g_open = 1.0 - arr[:, 12]
+        if g_open[0] > 0.35:
+            closed_idx = np.where((g_open < 0.25) & (arr[:, 2] < self.grasp_close_z_ceiling))[0]
+            if len(closed_idx):
+                c0 = int(closed_idx[0])
+                end = min(len(arr), c0 + dwell + 1)
+                z_trough = float(np.min(arr[max(0, c0 - 2):end, 2]))
+                out = arr.copy()
+                out[c0:end, 2] = np.minimum(out[c0:end, 2], z_trough)
+                return out.astype(np.asarray(smoothed).dtype, copy=False)
+        return smoothed
 
 
 class HolesawRecipeBimanualActions(HolesawSingleArmActions):
