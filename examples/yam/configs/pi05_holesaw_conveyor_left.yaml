@@ -28,7 +28,7 @@ robot:
 hz: 15
 
 storage:
-  language_instruction: "Pick three hole saws from the moving conveyor belt and place them in the red case."
+  language_instruction: "Pick up the hole saws from the moving conveyor belt and place them in the red case"
 
 eval:
   # Keep the policy at 15 Hz while shortening the USB camera frame period.

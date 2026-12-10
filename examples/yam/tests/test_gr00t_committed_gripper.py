@@ -5,7 +5,11 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from committed_range import GR00T_COMMITTED_GRIPPER_RANGE, gr00t_conditioning_prefix
+from committed_range import (
+    GR00T_COMMITTED_GRIPPER_RANGE,
+    gr00t_conditioning_prefix,
+    smooth_committed_joint_handoff,
+)
 
 
 def test_open_and_closed_gripper_are_clamped_for_conditioning_only():
@@ -38,16 +42,66 @@ class _RangeCheckingWorker:
         return SimpleNamespace(actions=actions)
 
 
-def test_rollout_commits_a_fully_open_gripper_without_the_worker_rejecting_it():
+@pytest.mark.parametrize("label", ["GR00T", "gr00t"])
+def test_rollout_commits_a_fully_open_gripper_without_the_worker_rejecting_it(label):
     from rollout_loop import checked_chunk
 
     worker = _RangeCheckingWorker()
     executed = np.tile(np.array([0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 1.0], dtype=np.float32), (4, 1))
     chunk, _ = checked_chunk(worker, {}, np.zeros(7, np.float32), "go", episode_start=False,
-                             committed_actions=executed)
+                             model_label=label, committed_actions=executed)
     assert worker.received[:, 6].max() <= 0.96
     assert np.array_equal(chunk[:4], executed)
     assert chunk[:4, 6].tolist() == [1.0] * 4
+
+
+def test_probe_clamps_gr00t_committed_gripper_before_querying_worker():
+    import managed_rollout
+
+    calls = []
+
+    def predict(**kwargs):
+        calls.append(kwargs)
+        committed = kwargs.get("committed_actions")
+        if committed is not None and not ((0.0 <= committed[:, 6]).all() and (committed[:, 6] <= 0.96).all()):
+            raise PermissionError("Step rejected: GR00T committed actions cannot round-trip")
+        actions = np.tile(np.array([0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.99], dtype=np.float32), (16, 1))
+        if committed is not None:
+            actions[:len(committed)] = committed
+        return SimpleNamespace(actions=actions)
+
+    host = SimpleNamespace(
+        identity=dict(state_dim=7, action_dim=7, action_horizon=16, camera_mapping={"top": "top"}, model_ref="gr00t"),
+        supports_committed_actions=lambda: True,
+        begin_episode=lambda: None,
+        session=SimpleNamespace(predict=predict, grant=SimpleNamespace(io_spec=SimpleNamespace(cameras={"top": (4, 4)}))),
+    )
+    managed_rollout.probe(host, "gr00t", "go", committed_actions=True)
+    assert len(calls) == 2
+    assert calls[1]["committed_actions"][0, 6] == pytest.approx(0.95)
+
+
+def test_smooth_committed_joint_handoff_ramps_replacement_seam_and_preserves_gripper():
+    prefix = np.array([
+        [0.00, 1.00, 1.00, -0.50, 0.00, 0.00, 0.00],
+        [0.00, 1.02, 1.02, -0.50, 0.00, 0.00, 0.00],
+        [0.00, 1.04, 1.04, -0.50, 0.00, 0.00, 0.00],
+    ], dtype=np.float32)
+    # Stock replacement suffix: internally smooth (0.02 rad/tick), but starts 0.48 rad away from prefix[-1]
+    # and opens the gripper immediately at row 3 over the red case.
+    suffix = np.stack([
+        np.array([0.00, 1.52 + 0.02 * i, 1.52 + 0.02 * i, -0.50, 0.00, 0.00, 0.96 if i < 5 else 0.0], dtype=np.float32)
+        for i in range(9)
+    ])
+    raw = np.concatenate([prefix, suffix], axis=0)
+    smoothed = smooth_committed_joint_handoff(raw, prefix_len=3, ramp_rows=4)
+
+    # Committed prefix and all gripper targets are preserved bit-for-bit.
+    np.testing.assert_array_equal(smoothed[:3], prefix)
+    np.testing.assert_array_equal(smoothed[:, 6], raw[:, 6])
+    # Single-tick 0.48 rad seam jump is reduced by >3x, and trajectory rejoins raw exactly by prefix_len + ramp_rows.
+    assert np.max(np.abs(np.diff(smoothed[:, :6], axis=0))) < 0.14
+    np.testing.assert_allclose(smoothed[7:, :6], raw[7:, :6], atol=1e-6)
 
 
 def test_other_models_still_send_the_rows_exactly_as_committed():

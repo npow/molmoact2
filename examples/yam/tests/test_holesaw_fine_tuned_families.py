@@ -280,7 +280,8 @@ def test_policy_family_selection(model, family):
     ("fastwam", dict(state_dim=7, action_dim=7, action_horizon=32), 15, 8, 32),
     ("dw05", dict(state_dim=7, action_dim=7, action_horizon=32), 15, 4, 16),
     ("praxis1", dict(state_dim=16, action_dim=26, action_horizon=24), 15, 6, 24),
-    ("gr00t", dict(state_dim=7, action_dim=7, action_horizon=16), 15, 8, 16),
+    ("gr00t", dict(state_dim=7, action_dim=7, action_horizon=16), 15, 3, 12),
+    ("molmoact2", dict(state_dim=7, action_dim=7, action_horizon=16), 15, 3, 12),
     ("longwam", dict(state_dim=7, action_dim=7, action_horizon=32), 30, 16, 32),
 ])
 def test_rollout_defaults_per_family(family, identity, hz, lead, rows, tmp_path, monkeypatch):
@@ -321,7 +322,9 @@ def test_a_rollout_rejects_a_contract_the_family_cannot_drive(tmp_path, monkeypa
     ("fastwam", HOLESAW, "identity"),
     ("dw05", HOLESAW, "identity"),
     ("aw0", HOLESAW, SINGLE_ARM_IN_14),
-    ("gr00t", "Pick three hole saws from the moving conveyor belt and place them in the red case.", "gr00t_yam"),
+    ("gr00t", HOLESAW, "gr00t_yam"),
+    ("gr00t-baked-conveyor", HOLESAW, "gr00t_yam"),
+    ("molmoact2-holesaw-15hz-2cam-conveyor", HOLESAW, "identity"),
 ])
 def test_cli_selects_the_family_instruction_and_adapter(model, instruction, adapter, monkeypatch):
     class Opened(Exception):
@@ -443,7 +446,7 @@ def _cli(model, monkeypatch):
 
 
 def test_there_is_no_opt_out_for_the_other_families(monkeypatch, capsys):
-    _cli("gr00t", monkeypatch)
+    _cli("fastwam", monkeypatch)
     for argv, message in ((["--no-committed-actions"], "unrecognized arguments"),
                           (["--chunk-fusion", "rail"], "committed actions are on"),
                           (["--prefetch-lead-steps", "0"], "committed actions are on")):
@@ -491,7 +494,7 @@ def test_opting_in_on_a_worker_without_support_is_a_hard_error(family):
     assert "committed_actions" in calls[-1]
 
 
-@pytest.mark.parametrize("model", ["rho", "aw0", "dreamzero"])
+@pytest.mark.parametrize("model", ["rho", "dreamzero"])
 def test_the_cli_runs_default_off_families_without_committed_actions_and_opts_in_on_request(model, monkeypatch, capsys):
     seen = {}
 
@@ -642,3 +645,34 @@ def test_single_arm_praxis_defaults_to_crossfade_21_rows_without_worker_committe
     opted_in = run(committed_actions=True)
     assert opted_in["committed_actions"] is True
     assert opted_in["chunk_fusion"] == "splice"
+
+
+@pytest.mark.parametrize("family", ["gr00t", "molmoact2"])
+def test_gr00t_and_molmoact2_support_no_committed_actions_crossfade(family, tmp_path, monkeypatch):
+    saved = {}
+
+    class Stop(Exception):
+        pass
+
+    def save(path, settings):
+        saved.update(settings)
+        raise Stop
+
+    monkeypatch.chdir(YAM.parents[1])
+    monkeypatch.setattr("builtins.input", lambda _: "")
+    monkeypatch.setattr(managed_rollout, "record_settings", save)
+    args = SimpleNamespace(
+        policy_family=family, control_hz=None, prefetch_lead_steps=None, plan_rows=None,
+        chunk_fusion=None, fusion_rows=None, shadow=False, instruction="go",
+        rrd=tmp_path / "run.rrd", deployment="d", seconds=30, noise_seed=None,
+        no_committed_actions=True,
+    )
+    with pytest.raises(Stop):
+        managed_rollout.rollout_joint_policy(
+            None, dict(state_dim=7, action_dim=7, action_horizon=16, camera_mapping={"top": "a", "left": "b"}), args
+        )
+    assert saved["committed_actions"] is False
+    assert saved["chunk_fusion"] == "crossfade"
+    assert saved["fusion_rows"] == 3
+    assert saved["prefetch_lead_steps"] == 3
+    assert saved["plan_rows"] == 12

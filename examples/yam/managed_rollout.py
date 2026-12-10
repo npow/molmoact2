@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from chunk_fusion import MODES as CHUNK_FUSION_MODES
+from committed_range import gr00t_conditioning_prefix
 from gripper_aperture import clip_predicted_aperture
 from rollout_compare import record_settings
 import run_recording
@@ -44,7 +45,9 @@ CONTROL_HZ_30_FAMILIES = frozenset({"flux3-action", "longwam", "rho", "aw0"})
 # the checkpoint was trained with. Only the left seven action columns ever reach the robot.
 PARKED_RIGHT_ARM_FAMILIES = frozenset({"isaac05", "aw0"})
 # Rows of each chunk the rollout executes before replanning. Upstream DW05 runs 8 of its 32 rows.
-DEFAULT_PLAN_ROWS = {"verne": 4, "dw05": 16}
+# GR00T (trt-bf16, ~45 ms) and MolmoAct2 (cuda-graph, ~45 ms) replan every 12 rows (0.8 s at 15 Hz) with a 3-row
+# lead so tail rows >0.8 s old never execute and red-case release pulses in rows 3..11 are never overwritten.
+DEFAULT_PLAN_ROWS = {"verne": 4, "dw05": 16, "gr00t": 12, "molmoact2": 12}
 # How successive chunks are joined when --chunk-fusion is not given. `splice` waits for the queued rows to run out, so a chunk
 # that arrives after ~72 ms sat ~212 ms before use (observation-to-command 288 ms for DW05 on the robot); `crossfade` takes it
 # on arrival (140 ms). Committed actions need splice, so they always use it.
@@ -302,6 +305,8 @@ def probe(host, family, instruction, *, committed_actions=True, noise_seed=None,
     prefix = actions[:1].copy()
     if family in {"rho", "verne"}:  # pose rows end with the gripper (praxis1's inverted one is left as is)
         prefix[:, -1] = np.clip(prefix[:, -1], 0, 1)
+    elif family == "gr00t":
+        prefix = gr00t_conditioning_prefix(prefix)
     elif family != "praxis1":
         prefix[:, 6] = np.clip(prefix[:, 6], 0, 1)
     if family in PARKED_RIGHT_ARM_FAMILIES and expected[1] == 14:
@@ -360,6 +365,7 @@ def rollout_joint_policy(host, identity, args):
         args.fusion_rows = (
             6 if (family == DECLARED_FAMILY and not committed)
             else 5 if (getattr(args, "praxis_holesaw_single_arm", False) and not committed)
+            else 3 if (family in {"gr00t", "molmoact2"} and not committed)
             else 4
         )
     if args.chunk_fusion is None:
@@ -368,7 +374,7 @@ def rollout_joint_policy(host, identity, args):
             if not committed and (
                 family == DECLARED_FAMILY
                 or getattr(args, "praxis_holesaw_single_arm", False)
-                or getattr(args, "no_committed_actions", False) and family == "praxis1"
+                or getattr(args, "no_committed_actions", False) and family in {"praxis1", "gr00t", "molmoact2"}
             )
             else default_chunk_fusion(family, committed)
         )
@@ -376,13 +382,11 @@ def rollout_joint_policy(host, identity, args):
     if lead_steps is None:
         # The default lead is about 0.5 s of queued rows: 8 at 15 Hz, 16 at 30 Hz (Rho). AW-0 measured 63 ms p50 / 70 ms p95 / 254 ms max on the Thor (2 ticks at 30 Hz), so it uses a lead of 6 (200 ms): response-to-command was ~540 ms at 16. DW05 runs a 16-row plan with a lead of 4
         # (about 2 ticks of measured latency plus margin): a chunk spliced at the boundary is then ~4 ticks old, so 12 of its 16 rows are usable.
-        # Praxis likewise: a Thor trace shows a plan ready about 70 ms after its observation (p99 126 ms, max 168 ms) but
-        # not accepted until the lead's rows have run, 540 ms with a lead of 8; a lead of 4 (267 ms) covers the worst call
-        # and brings observation-to-command from about 620 ms to about 340 ms. On the single-arm Holesaw checkpoint a
-        # request takes ~330 ms to land (predict 250 + IK 20 + network), past a lead of 4 (267 ms): 26 of 74 chunks
-        # missed the boundary by one tick and were dropped. A lead of 6 (400 ms) missed 1 of 46.
+        # GR00T (trt-bf16, 44-50 ms p50, 174 ms max) and MolmoAct2 (cuda-graph, 42-49 ms p50, 132 ms max) complete 100%
+        # of steady-state calls inside 3 ticks (200 ms at 15 Hz), cutting observation-to-command from ~600 ms to ~200 ms.
         default_lead = {"verne": 1, "flux3-action": 4, "longwam": 16,
-                        "rho": 16, "aw0": 6, "dw05": 4, "praxis1": 6}.get(family, 8)
+                        "rho": 16, "aw0": 6, "dw05": 4, "praxis1": 6,
+                        "gr00t": 3, "molmoact2": 3}.get(family, 8)
         if declared is not None:
             # Spliced/committed runs queue ~0.6 s of rows; fusing runs (crossfade) blend on arrival (~180 ms predict+IK),
             # so a 0.3 s lead (9 ticks at 30 Hz) eliminates hold ticks and phase lag while letting rows 0..28 execute.
@@ -902,9 +906,9 @@ def main():
     settings.add_argument("--committed-actions", action="store_true",
                           help="condition predictions on the queued commands; needed only for the families in "
                                "COMMITTED_ACTIONS_DEFAULT_OFF, all others always do")
-    if family in {DECLARED_FAMILY, "praxis1"}:
+    if family in {DECLARED_FAMILY, "praxis1", "gr00t", "molmoact2"}:
         settings.add_argument("--no-committed-actions", action="store_true",
-                              help="declared/praxis1 deployments: run without committed actions")
+                              help="declared/praxis1/gr00t/molmoact2 deployments: run without committed actions")
     settings.add_argument("--plan-rows", type=int,
                           help="rows of each chunk to execute before replanning (default: the family's, else the whole chunk)")
     settings.add_argument("--prefetch-lead-steps", type=int)
@@ -931,9 +935,14 @@ def main():
         and not target.praxis_holesaw_bimanual
         and praxis_holesaw_recipe_bimanual(deployment.checkpoint_uri)
     )
+    holesaw_checkpoint = any(
+        token in ((model_id or "") + " " + (getattr(deployment, "checkpoint_uri", "") or "")).lower()
+        for token in ("holesaw", "conveyor")
+    )
     if args.instruction is None:
         args.instruction = (HOLESAW_INSTRUCTION
-                            if family in HOLESAW_FINE_TUNED_FAMILIES or args.praxis_holesaw_single_arm
+                            if family in HOLESAW_FINE_TUNED_FAMILIES or holesaw_checkpoint
+                            or args.praxis_holesaw_single_arm
                             or args.praxis_holesaw_recipe_bimanual
                             or (family == "praxis1" and (target.praxis_holesaw_bimanual
                                                          or praxis_holesaw_bimanual(deployment.checkpoint_uri)))
@@ -961,6 +970,7 @@ def main():
         args.fusion_rows = (
             6 if (family == DECLARED_FAMILY and not args.committed_actions)
             else 5 if (args.praxis_holesaw_single_arm and not args.committed_actions)
+            else 3 if (family in {"gr00t", "molmoact2"} and not args.committed_actions)
             else 4
         )
     if args.chunk_fusion is None:
@@ -969,7 +979,7 @@ def main():
             if not args.committed_actions and (
                 family == DECLARED_FAMILY
                 or args.praxis_holesaw_single_arm
-                or getattr(args, "no_committed_actions", False) and family == "praxis1"
+                or getattr(args, "no_committed_actions", False) and family in {"praxis1", "gr00t", "molmoact2"}
             )
             else default_chunk_fusion(family, args.committed_actions)
         )

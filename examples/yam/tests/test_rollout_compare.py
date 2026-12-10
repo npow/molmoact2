@@ -118,8 +118,8 @@ def test_verdict_waits_for_a_third_combination_even_if_it_ranks_last(third_score
     assert f"each combination needs at least {MIN_RUNS}" in line
 
 
-@pytest.mark.parametrize("lead", [None, 8])
-def test_joint_rollout_records_resolved_prefetch_lead(lead, tmp_path, monkeypatch):
+@pytest.mark.parametrize("lead, expected", [(None, 3), (8, 8)])
+def test_joint_rollout_records_resolved_prefetch_lead(lead, expected, tmp_path, monkeypatch):
     import managed_rollout
 
     class SettingsSaved(Exception):
@@ -139,7 +139,7 @@ def test_joint_rollout_records_resolved_prefetch_lead(lead, tmp_path, monkeypatc
                 "camera_mapping": {"top": "top", "left": "left", "right": "right"}}
     with pytest.raises(SettingsSaved):
         managed_rollout.rollout_joint_policy(None, identity, args)
-    assert read_sidecar(recording)["settings"]["prefetch_lead_steps"] == 8
+    assert read_sidecar(recording)["settings"]["prefetch_lead_steps"] == expected
 
 
 def test_settings_are_saved_beside_the_recording_and_scored_later(tmp_path, capsys):

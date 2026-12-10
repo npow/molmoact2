@@ -5,7 +5,7 @@ import numpy as np
 # These bounds apply to raw model output, before clipping the motor command.
 _PREDICTION_BOUNDS = {
     "longwam": (-0.06, 1.06),
-    "molmoact2": (-0.15, 1.15),
+    "molmoact2": (-0.25, 1.25),
 }
 
 

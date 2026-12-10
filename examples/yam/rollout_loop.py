@@ -22,7 +22,7 @@ import rerun as rr
 import rerun.blueprint as rrb
 
 from chunk_fusion import MODES as CHUNK_FUSION_MODES, ChunkPlan
-from committed_range import gr00t_conditioning_prefix
+from committed_range import gr00t_conditioning_prefix, smooth_committed_joint_handoff
 from frame_capture_time import session_capture_time
 from gripper_aperture import clip_predicted_aperture
 from orchestral_session_bridge import redial_session_transport
@@ -76,7 +76,7 @@ def checked_chunk(session, cameras, state, instruction, *, episode_start, action
             parked = np.broadcast_to(state_padding, (len(committed_actions), len(state_padding)))
             committed_actions = np.concatenate([committed_actions, parked], axis=1)
         executed_actions = committed_actions
-        if model_label == "GR00T":
+        if model_label.lower() == "gr00t":
             committed_actions = gr00t_conditioning_prefix(executed_actions)
         sensors["committed_actions"] = committed_actions
     if noise_seed is not None:
@@ -106,6 +106,8 @@ def checked_chunk(session, cameras, state, instruction, *, episode_start, action
     chunk = chunk[:max_plan_rows]
     if state_padding is not None:
         chunk = chunk[:, :len(state)]
+    if committed_actions is not None and pose_actions is None:
+        chunk = smooth_committed_joint_handoff(chunk, len(committed_actions))
     ik_seconds = 0.0
     if pose_actions:
         from tool_pose_actions import UnreachableToolPose
