@@ -413,3 +413,63 @@ def test_declared_deployment_accepts_no_committed_actions_opt_out(monkeypatch):
         monkeypatch.setattr("sys.argv", ["managed_rollout.py", *argv])
         managed_rollout.main()
         assert seen["committed_actions"] is expected and seen["args_ca"] is expected
+
+
+def test_no_committed_actions_declared_rollout_defaults_to_crossfade_and_300ms_prefetch(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import managed_rollout
+
+    class Saved(Exception):
+        pass
+
+    saved = {}
+
+    def record(path, settings):
+        saved.update(settings)
+        raise Saved
+
+    monkeypatch.chdir(CONFIGS.parents[2])
+    monkeypatch.setattr("builtins.input", lambda _: "")
+    monkeypatch.setattr(managed_rollout, "record_settings", record)
+    identity = dict(state_dim=7, action_dim=10, action_horizon=32, camera_mapping={"top": "images.middle"})
+    args = SimpleNamespace(
+        policy_family=managed_rollout.DECLARED_FAMILY, control_hz=None, prefetch_lead_steps=None,
+        plan_rows=None, chunk_fusion=None, fusion_rows=None, shadow=False, instruction="pick",
+        rrd=tmp_path / "run.rrd", deployment="d", seconds=30, noise_seed=None,
+        committed_actions=False, no_committed_actions=True,
+        declared=managed_rollout.holesaw_declared_poses(FLUX_EE50, identity),
+    )
+    with pytest.raises(Saved):
+        managed_rollout.rollout_joint_policy(None, identity, args)
+    assert (saved["chunk_fusion"], saved["fusion_rows"], saved["prefetch_lead_steps"]) == ("crossfade", 6, 9)
+
+
+def test_holesaw_declared_poses_guards_camera_pole_and_overhead_singularity():
+    import managed_rollout
+
+    identity = dict(state_dim=7, action_dim=10, action_horizon=32)
+    poses = managed_rollout.holesaw_declared_poses(FLUX_EE50, identity)
+    start = np.array([-0.125, 1.413, 0.453, 0.132, -0.504, -1.271, 0.02])
+    # Retract sweep crossing x <= 0 toward the overhead camera mast at (x ~ 0.00, y ~ +0.22, z ~ 0.41).
+    pos = np.linspace([0.14, -0.04, 0.18], [-0.10, 0.27, 0.41], 32)
+    angles = np.linspace(-0.15, 1.55, 32)
+    _, rot0 = poses._poses(start[None])
+    rots = np.array([
+        np.array([[np.cos(a), -np.sin(a), 0.0], [np.sin(a), np.cos(a), 0.0], [0.0, 0.0, 1.0]]) @ rot0[0]
+        for a in angles
+    ])
+    wire = np.column_stack([pos, encode_rotations(rots, "matrix_rows"), np.full(32, 0.05)])
+    solved = poses.smooth_trajectory(poses.actions(wire, start))
+    assert solved.shape == (32, 7)
+    assert np.all(solved[:, 0] >= -0.80 - 1e-6) and np.all(solved[:, 0] <= 0.72 + 1e-6)
+    assert np.max(np.abs(np.diff(solved[:, :6], axis=0))) <= 0.16 + 1e-6
+
+    kin = poses.kinematics
+    data = kin._mj.MjData(kin.model)
+    pole_xy = np.array([0.00, 0.22])
+    for row in solved:
+        data.qpos[kin.qpos] = row[:6]
+        kin._mj.mj_kinematics(kin.model, data)
+        for body_id in (4, 5, 6, 7, 10):
+            if data.xpos[body_id, 2] > 0.08:
+                assert np.linalg.norm(data.xpos[body_id, :2] - pole_xy) > 0.12

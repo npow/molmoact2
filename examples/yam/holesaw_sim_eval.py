@@ -1133,20 +1133,10 @@ def run_policy_simulation(
         declared = None
         praxis_pose_actions = None
         if policy_adapter == DECLARED_ADAPTER:
-            from declared_tool_poses import DeclaredToolPoses
+            from managed_rollout import holesaw_declared_poses
 
             assert semantics is not None, "--semantics JSON is required for declared_semantics policy_adapter"
-            declared = DeclaredToolPoses(
-                semantics,
-                state_dim=identity["state_dim"],
-                action_shape=(identity["action_horizon"], identity["action_dim"]),
-                descriptions=[Path(__file__).with_name("configs")],
-                joint_names=[f"joint{i}" for i in range(1, 7)],
-                max_joint_step_rad=0.25,
-                accept_norm=12.0,
-                first_row_max_step_rad=0.5,
-                joint_limit_margin_rad=0.05,
-            )
+            declared = holesaw_declared_poses(semantics, identity)
         elif is_praxis:
             from managed_rollout import praxis_holesaw_recipe_bimanual
             from tool_pose_actions import (
@@ -1185,6 +1175,8 @@ def run_policy_simulation(
             lead = int(prefetch_lead_steps)
         elif is_praxis:
             lead = min(6, eff_plan_rows - 1) if (use_committed or praxis_single_arm) else 0
+        elif declared is not None and not use_committed:
+            lead = min(int(round(0.3 * hz)), eff_plan_rows - 1)
         else:
             lead = min(4 if hz <= 15.0 else 8, eff_plan_rows - 1) if use_committed else 0
 
@@ -1198,8 +1190,12 @@ def run_policy_simulation(
         grasp_site_id = model.site("grasp_site").id
         distractor_min_dist = 10.0
 
-        use_crossfade_plan = praxis_single_arm and not use_committed
-        chunk_plan = ChunkPlan("crossfade", blend_rows=5) if use_crossfade_plan else None
+        use_crossfade_plan = (praxis_single_arm or declared is not None) and not use_committed
+        chunk_plan = (
+            ChunkPlan("crossfade", blend_rows=6 if declared is not None else 5)
+            if use_crossfade_plan
+            else None
+        )
         queued: List[np.ndarray] = []
         prev_q6_safe: Optional[np.ndarray] = None
         done_t: Optional[float] = None
@@ -1262,10 +1258,15 @@ def run_policy_simulation(
                             if len(suffix)
                             else np.empty((0, 7), dtype=np.float32)
                         )
+                        if len(solved) >= 2:
+                            solved = declared.smooth_trajectory(solved, anchor=seed_q if kept_len else None)
                         if len(solved) < len(suffix):
                             ik_truncated_chunks += 1
                         new_plan = np.vstack([kept_prefix, solved]) if kept_prefix is not None else solved
-                        queued = [row for row in new_plan]
+                        if chunk_plan is not None:
+                            chunk_plan.add(new_plan, chunk_plan.slot)
+                        else:
+                            queued = [row for row in new_plan]
                     except UnreachableToolPose:
                         ik_failures += 1
                 elif praxis_pose_actions is not None:

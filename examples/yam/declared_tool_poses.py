@@ -17,6 +17,7 @@ Orchestral; Orchestral's SDK converts joint-space checkpoints and leaves tool po
 from __future__ import annotations
 
 import hashlib
+import math
 import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -107,12 +108,15 @@ def _description(digest, descriptions):
 
 
 def tool_kinematics(frame, *, descriptions, joint_names, max_joint_step_rad, first_row_max_step_rad=None,
-                    joint_limit_margin_rad=0.0, accept_norm=None):
+                    joint_limit_margin_rad=0.0, accept_norm=None, sub_stop_accept_norm=None,
+                    rotation_tolerance=None, step_regularization=0.0, joint_smooth_passes=0,
+                    joint_bounds=None):
     """``ToolPoseActions`` whose tool body is exactly the declared tool frame.
 
     The description must be byte-identical to the declared one. Its visual and collision geometry is
     dropped (kinematics only), and the tool frame is added as a link fixed to ``link`` at ``xyz``/``rpy``.
     ``joint_limit_margin_rad`` widens each driven joint's limits; recorded commands go slightly past them.
+    ``joint_bounds`` intersects named joints with cell-specific ``(lower, upper)`` limits (e.g. camera masts).
     ``first_row_max_step_rad`` lets row 0 lead the measured joints by more than later rows step.
     """
     from tool_pose_actions import ToolPoseActions
@@ -143,9 +147,72 @@ def tool_kinematics(frame, *, descriptions, joint_names, max_joint_step_rad, fir
         kinematics.first_row_max_step_rad = first_row_max_step_rad
         if accept_norm is not None:  # a solve is accepted within this many position/rotation tolerances
             kinematics.accept_norm = accept_norm
+        if sub_stop_accept_norm is not None:
+            kinematics.sub_stop_accept_norm = sub_stop_accept_norm
+        if rotation_tolerance is not None:
+            kinematics.rotation_tolerance = float(rotation_tolerance)
+        kinematics.step_regularization = float(step_regularization)
+        kinematics.joint_smooth_passes = int(joint_smooth_passes)
+        if joint_bounds:
+            name_to_idx = {name: idx for idx, name in enumerate(joint_names)}
+            for name, (low, high) in joint_bounds.items():
+                if name not in name_to_idx:
+                    raise ValueError(f"joint_bounds names unknown joint {name!r}")
+                idx = name_to_idx[name]
+                lo = max(float(kinematics.lower[idx]), float(low))
+                hi = min(float(kinematics.upper[idx]), float(high))
+                if lo >= hi:
+                    raise ValueError(f"joint_bounds for {name!r} leaves an empty range [{lo}, {hi}]")
+                kinematics.lower[idx], kinematics.upper[idx] = lo, hi
         return kinematics
     finally:
         Path(file.name).unlink()
+
+
+def guard_forward_workspace(canonical, bounds):
+    """Project out-of-sector / behind-column canonical ``(N, 10)`` tool poses into a cell's safe sector."""
+    if not bounds:
+        return canonical
+    out = canonical.copy()
+    pos = out[:, :3].copy()
+    rots = decode_rotations(out[:, 3:9], "matrix_rows")
+    max_z = bounds.get("max_z")
+    ramp = bounds.get("min_x_ramp")  # ((z0, x0), (z1, x1))
+    azimuth = bounds.get("azimuth_bounds")  # (theta_min, theta_max)
+    min_r = float(bounds.get("azimuth_min_radius", 0.065))
+    heading_slack = float(bounds.get("heading_slack_rad", 0.30))
+
+    for i in range(len(out)):
+        x, y, z = pos[i]
+        if max_z is not None and z > max_z:
+            z = float(max_z)
+        if ramp is not None:
+            (z0, x0), (z1, x1) = ramp
+            alpha = min(1.0, max(0.0, (z - z0) / max(z1 - z0, 1e-6)))
+            x = max(x, x0 + alpha * (x1 - x0))
+        if azimuth is not None:
+            theta_min, theta_max = azimuth
+            r_xy = math.hypot(x, y)
+            if r_xy > min_r:
+                theta = math.atan2(y, x)
+                theta_c = min(max(theta, theta_min), theta_max)
+                if abs(theta_c - theta) > 1e-6:
+                    x = r_xy * math.cos(theta_c)
+                    y = r_xy * math.sin(theta_c)
+            fwd_x, fwd_y = -rots[i, 0, 2], -rots[i, 1, 2]
+            fwd_h = math.hypot(fwd_x, fwd_y)
+            if fwd_h > 0.25:
+                psi = math.atan2(fwd_y, fwd_x)
+                psi_c = min(max(psi, theta_min - heading_slack), theta_max + heading_slack)
+                dtheta = (psi_c - psi) * min(1.0, (fwd_h - 0.25) / 0.25)
+                if abs(dtheta) > 1e-6:
+                    c, s = math.cos(dtheta), math.sin(dtheta)
+                    rots[i] = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]) @ rots[i]
+        pos[i] = (x, y, z)
+
+    out[:, :3] = pos
+    out[:, 3:9] = encode_rotations(rots, "matrix_rows")
+    return out
 
 
 class DeclaredToolPoses:
@@ -158,7 +225,9 @@ class DeclaredToolPoses:
     """
 
     def __init__(self, semantics, *, state_dim, action_shape, descriptions, joint_names, max_joint_step_rad,
-                 first_row_max_step_rad=None, joint_limit_margin_rad=0.0, accept_norm=None, group=None,
+                 first_row_max_step_rad=None, joint_limit_margin_rad=0.0, accept_norm=None,
+                 sub_stop_accept_norm=None, rotation_tolerance=None, step_regularization=0.0,
+                 joint_smooth_passes=0, joint_bounds=None, workspace_bounds=None, group=None,
                  robot_gripper=(1.0, 0.0),
                  gripper_tolerance=0.0):
         if not isinstance(semantics, dict):
@@ -190,10 +259,16 @@ class DeclaredToolPoses:
             raise ValueError(f"state and actions must be poses of one declared tool frame; they name {sorted(tools)}")
         self.tool = next(iter(tools))
         self.tool_frame = semantics["tools"][self.tool]
+        self.workspace_bounds = dict(workspace_bounds) if workspace_bounds is not None else None
         self.kinematics = tool_kinematics(self.tool_frame, descriptions=descriptions, joint_names=joint_names,
                                           max_joint_step_rad=max_joint_step_rad,
                                           first_row_max_step_rad=first_row_max_step_rad,
-                                          joint_limit_margin_rad=joint_limit_margin_rad, accept_norm=accept_norm)
+                                          joint_limit_margin_rad=joint_limit_margin_rad, accept_norm=accept_norm,
+                                          sub_stop_accept_norm=sub_stop_accept_norm,
+                                          rotation_tolerance=rotation_tolerance,
+                                          step_regularization=step_regularization,
+                                          joint_smooth_passes=joint_smooth_passes,
+                                          joint_bounds=joint_bounds)
         rate = semantics.get("control_rate_hz")
         if not isinstance(rate, (int, float)) or isinstance(rate, bool) or rate <= 0:
             raise ValueError("the declaration needs the control_rate_hz its rows were trained at")
@@ -287,7 +362,13 @@ class DeclaredToolPoses:
                 canonical[:, 3:9] = decode_rotations(values, segment["encoding"])[:, :2].reshape(-1, 6)
             else:
                 canonical[:, 9] = self._to_robot_aperture(values[:, 0], segment)
+        if self.workspace_bounds is not None:
+            canonical = guard_forward_workspace(canonical, self.workspace_bounds)
         return self.kinematics.actions(canonical, joint_state, matrix_policy=False, from_measured=from_measured)
+
+    def smooth_trajectory(self, solved, *, anchor=None):
+        """Zero-phase joint-space filter delegated to ``self.kinematics`` (gripper untouched)."""
+        return self.kinematics.smooth_trajectory(solved, anchor=anchor)
 
     def committed(self, joint_targets, *, matrix_policy=False):
         """Queued joint commands ``(k, 7)`` as the model's own rows: their tool poses and grippers."""

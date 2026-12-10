@@ -125,7 +125,7 @@ def redial_session_transport(session: Any, *, timeout_s: Optional[float] = None)
         if callable(getattr(transport, "close", None)):
             transport.close()
         options = getattr(session, "_connection_options", {}) or {}
-        connect_timeout = max(3.0, float(timeout_s)) if timeout_s is not None else None
+        connect_timeout = max(8.0, float(timeout_s)) if timeout_s is not None else None
         orig_op_timeout = getattr(_transport_mod, "_quic_operation_timeout_seconds", None)
         new_transport = None
         try:

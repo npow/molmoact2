@@ -119,6 +119,43 @@ def policy_family(model_id):
 #: poses; it needs no entry in the family tables. The YAM arm's joints, as the declared kinematics name them.
 DECLARED_FAMILY = "declared"
 YAM_JOINTS = [f"joint{i}" for i in range(1, 7)]
+#: Cell-level joint and forward-sector bounds for the left YAM arm on the bimanual Holesaw conveyor rig:
+#: keeps both the wrist/gripper (+joint1) and 24.4 cm rear elbow boom (-joint1) >= 13 cm clear of the
+#: overhead camera mast at (x ~ 0.00, y ~ +0.22) and prevents crossing behind the x = 0 shoulder singularity.
+HOLESAW_LEFT_JOINT_BOUNDS = {"joint1": (-0.80, 0.72)}
+HOLESAW_LEFT_WORKSPACE_BOUNDS = {
+    "azimuth_bounds": (-0.75, 0.68),
+    "min_x_ramp": ((0.18, 0.044), (0.28, 0.130)),
+    "max_z": 0.44,
+}
+
+
+def holesaw_declared_poses(semantics, identity):
+    """Build ``DeclaredToolPoses`` configured for smooth, pole-safe left-arm execution on the Holesaw rig."""
+    from declared_tool_poses import DeclaredToolPoses
+
+    return DeclaredToolPoses(
+        semantics,
+        state_dim=identity["state_dim"],
+        action_shape=(identity["action_horizon"], identity["action_dim"]),
+        descriptions=[Path(__file__).with_name("configs")],
+        joint_names=YAM_JOINTS,
+        # 0.16 rad per 30 Hz row (4.8 rad/s) tracks fast wrist unfolds without 7.5 rad/s null-space whips.
+        # At the home mechanical stop (joint2 = 0 on the follower), the GELLO leader arm in the Holesaw demos
+        # rests down to joint2 = -0.37 rad (~21 mm below the follower's -0.05 rad bound); accept_norm=10 and
+        # sub_stop_accept_norm=12 let sub-stop poses project cleanly onto joint2 = -0.05 rad while interior
+        # poses solve to sub-mm accuracy. step_regularization=3.5 + 1 joint smoothing pass suppress branch flips.
+        max_joint_step_rad=0.16,
+        first_row_max_step_rad=1.0,
+        joint_limit_margin_rad=0.05,
+        accept_norm=10.0,
+        sub_stop_accept_norm=12.0,
+        rotation_tolerance=0.04,
+        step_regularization=3.5,
+        joint_smooth_passes=1,
+        joint_bounds=HOLESAW_LEFT_JOINT_BOUNDS,
+        workspace_bounds=HOLESAW_LEFT_WORKSPACE_BOUNDS,
+    )
 
 
 def declared_semantics(client, deployment, path=None):
@@ -318,6 +355,23 @@ def rollout_joint_policy(host, identity, args):
         plan_rows = min(plan_rows, ISAAC_BIMANUAL_PLAN_ROWS)
     if plan_rows > checked_shape[0]:
         raise SystemExit(f"--plan-rows must not exceed the chunk length ({checked_shape[0]})")
+    committed = committed_enabled(family, args)
+    if getattr(args, "fusion_rows", None) is None:
+        args.fusion_rows = (
+            6 if (family == DECLARED_FAMILY and not committed)
+            else 5 if (getattr(args, "praxis_holesaw_single_arm", False) and not committed)
+            else 4
+        )
+    if args.chunk_fusion is None:
+        args.chunk_fusion = (
+            "crossfade"
+            if not committed and (
+                family == DECLARED_FAMILY
+                or getattr(args, "praxis_holesaw_single_arm", False)
+                or getattr(args, "no_committed_actions", False) and family == "praxis1"
+            )
+            else default_chunk_fusion(family, committed)
+        )
     lead_steps = args.prefetch_lead_steps
     if lead_steps is None:
         # The default lead is about 0.5 s of queued rows: 8 at 15 Hz, 16 at 30 Hz (Rho). AW-0 measured 63 ms p50 / 70 ms p95 / 254 ms max on the Thor (2 ticks at 30 Hz), so it uses a lead of 6 (200 ms): response-to-command was ~540 ms at 16. DW05 runs a 16-row plan with a lead of 4
@@ -330,18 +384,13 @@ def rollout_joint_policy(host, identity, args):
         default_lead = {"verne": 1, "flux3-action": 4, "longwam": 16,
                         "rho": 16, "aw0": 6, "dw05": 4, "praxis1": 6}.get(family, 8)
         if declared is not None:
-            # About 0.6 s of queued rows covers one chunk on one GPU; a knob, set it with --prefetch-lead-steps.
-            default_lead = math.ceil(0.6 * args.control_hz)
+            # Spliced/committed runs queue ~0.6 s of rows; fusing runs (crossfade) blend on arrival (~180 ms predict+IK),
+            # so a 0.3 s lead (9 ticks at 30 Hz) eliminates hold ticks and phase lag while letting rows 0..28 execute.
+            lead_sec = 0.3 if args.chunk_fusion != "splice" else 0.6
+            default_lead = math.ceil(lead_sec * args.control_hz)
         lead_steps = min(default_lead, plan_rows - 1)
     if lead_steps >= plan_rows:
         raise SystemExit(f"--prefetch-lead-steps must be below the rollout plan length ({plan_rows})")
-    committed = committed_enabled(family, args)
-    if args.chunk_fusion is None:
-        args.chunk_fusion = (
-            "crossfade"
-            if not committed and (getattr(args, "praxis_holesaw_single_arm", False) or getattr(args, "no_committed_actions", False) and family == "praxis1")
-            else default_chunk_fusion(family, committed)
-        )
     if committed and (args.chunk_fusion != "splice" or lead_steps < 1):
         raise SystemExit("Committed actions are on: use --chunk-fusion splice and at least one prefetch lead step.")
     temporal_history = None
@@ -467,7 +516,8 @@ def rollout_joint_policy(host, identity, args):
                             warm_history = TemporalJointHistory(identity["history_rows"])
                             warm_history.observe(frames, measured[:7])
                             warm_cameras, history_inputs = warm_history.inputs()
-                        for attempt in range(2):
+                        warmup_timeout = max(predict_timeout, 10.0)
+                        for attempt in range(3):
                             try:
                                 _, warm_elapsed = rollout["checked_chunk"](
                                     host.session, warm_cameras, measured[:7].copy(), args.instruction,
@@ -476,16 +526,19 @@ def rollout_joint_policy(host, identity, args):
                                     observation_time=0.0 if timestamp_observations else None,
                                     max_plan_rows=plan_rows, history_inputs=history_inputs,
                                     state_padding=state_padding, noise_seed=args.noise_seed,
-                                    predict_timeout=predict_timeout,
+                                    predict_timeout=warmup_timeout,
                                 )
                                 print(f"[{family.lower()}] Post-CAN live warmup ready in {warm_elapsed * 1000:.0f} ms.",
                                       flush=True)
                                 break
                             except Exception as error:
-                                if attempt == 1:
+                                if attempt == 2:
                                     raise
                                 print(f"[{family.lower()}] Post-CAN warmup stalled ({type(error).__name__}: {error}); "
                                       "re-opening QUIC transport...", flush=True)
+                        transport = getattr(host.session, "_transport", None)
+                        if isinstance(getattr(transport, "_timeout_s", None), (int, float)):
+                            transport._timeout_s = float(predict_timeout)
                         if callable(getattr(host.session, "new_episode", None)):
                             host.session.new_episode()
                     trace = rollout["RolloutTrace"](recording, recording_start, host.session)
@@ -801,7 +854,14 @@ def main():
         parser.error("--soak-hours must be finite and nonnegative")
     client = Orchestral()
     try:
-        deployment = client.deployments.get(target.deployment)
+        for attempt in range(3):
+            try:
+                deployment = client.deployments.get(target.deployment)
+                break
+            except Exception as exc:
+                if attempt == 2 or not any(code in str(exc) for code in ("HTTP 502", "HTTP 503", "HTTP 504")):
+                    raise
+                time.sleep(1.0 * (attempt + 1))
         model_id = deployment.model_id
         semantics = declared_semantics(client, deployment, target.semantics)
     finally:
@@ -894,13 +954,23 @@ def main():
     if args.prefetch_lead_steps is not None and args.prefetch_lead_steps < 0:
         settings.error("--prefetch-lead-steps must be nonnegative")
     # Committed actions (RTC) need splice handoffs and at least one queued row.
-    args.committed_actions = committed_enabled(family, args)
+    args.committed_actions = (
+        not args.no_committed_actions if family == DECLARED_FAMILY else committed_enabled(family, args)
+    )
     if args.fusion_rows is None:
-        args.fusion_rows = 5 if (args.praxis_holesaw_single_arm and not args.committed_actions) else 4
+        args.fusion_rows = (
+            6 if (family == DECLARED_FAMILY and not args.committed_actions)
+            else 5 if (args.praxis_holesaw_single_arm and not args.committed_actions)
+            else 4
+        )
     if args.chunk_fusion is None:
         args.chunk_fusion = (
             "crossfade"
-            if not args.committed_actions and (args.praxis_holesaw_single_arm or getattr(args, "no_committed_actions", False) and family == "praxis1")
+            if not args.committed_actions and (
+                family == DECLARED_FAMILY
+                or args.praxis_holesaw_single_arm
+                or getattr(args, "no_committed_actions", False) and family == "praxis1"
+            )
             else default_chunk_fusion(family, args.committed_actions)
         )
     if target.soak_hours <= 0 and args.committed_actions and (
@@ -936,24 +1006,7 @@ def main():
         identity = host.open()
         probe_state = None
         if family == DECLARED_FAMILY:
-            from declared_tool_poses import DeclaredToolPoses
-
-            args.declared = DeclaredToolPoses(
-                semantics, state_dim=identity["state_dim"],
-                action_shape=(identity["action_horizon"], identity["action_dim"]),
-                descriptions=[Path(__file__).with_name("configs")], joint_names=YAM_JOINTS,
-                # Near the wrist singularity a predicted pose needs more than 0.12 rad per 30 Hz row. At the home
-                # mechanical stop (joint2 = 0 on the follower), the GELLO leader arm in the Holesaw demos rests down
-                # to joint2 = -0.37 rad (~21 mm below the follower's -0.05 rad bound), which truncated waiting chunks
-                # to 1-3 rows at 5 mm acceptance and refused row 0 once x < 0.044 m. Interior poses still converge to
-                # 0.2 mm / 0.002 rad; accept_norm=12 lets sub-stop poses project onto joint2 = -0.05 rad.
-                max_joint_step_rad=0.25, accept_norm=12.0,
-                # A chunk's first row leads the measured joints (the recorded commands do, by up to ~0.4 rad), and
-                # recorded commands go slightly past the URDF limits; without both, IK refused a third of
-                # the recording's own trajectories at row 0. The executor's per-tick cap still bounds the motion.
-                first_row_max_step_rad=0.5, joint_limit_margin_rad=0.05)
-            # Committed actions are on unless --no-committed-actions; probe() refuses a Worker without them.
-            args.committed_actions = not args.no_committed_actions
+            args.declared = holesaw_declared_poses(semantics, identity)
             if args.no_committed_actions:
                 print("Committed actions are off for this declared Worker (--no-committed-actions).", flush=True)
             elif args.chunk_fusion != "splice":
