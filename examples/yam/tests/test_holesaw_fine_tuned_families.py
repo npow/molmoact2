@@ -708,3 +708,58 @@ def test_holesaw_rho_actions_keeps_off_manifold_and_sub_stop_chunks_whole():
     assert solved.shape == (20, 7)
     for q_sol, target in zip(solved, rows):
         assert np.linalg.norm(ik.state(q_sol)[:3] - target[:3]) < 0.004
+
+
+def test_dexmal_holesaw_defaults_to_crossfade_and_shifts_legacy_pi_joint1(tmp_path, monkeypatch):
+    seen = {}
+
+    def predict(*, cameras, state, instruction, episode_start, **kwargs):
+        seen["state"] = state.copy()
+        seen["kwargs"] = kwargs
+        # Legacy Holesaw v1 Dexmal outputs waist joint1 centered near +pi (+3.10..+3.83 rad).
+        out = np.tile(np.array([np.pi + 0.25, 1.5, 1.0, -0.2, -0.5, -0.8, 0.9], dtype=np.float32), (10, 1))
+        return SimpleNamespace(actions=out)
+
+    measured = np.array([-0.04, 0.01, 0.01, -0.07, 0.0, -0.05, 0.0], dtype=np.float32)
+    offset = (
+        float(np.pi)
+        if managed_rollout.dexmal_legacy_pi_joint1(
+            "file:///cache/private-checkpoints/dm05-holesaw-step002000-60a890d7",
+            "dm05-holesaw-single-arm-inductor-private",
+        )
+        else 0.0
+    )
+    assert offset == pytest.approx(np.pi)
+    assert not managed_rollout.dexmal_legacy_pi_joint1("hf://orchestrallabs/dexmal-yam-holesaw-15hz", "dm05-15hz")
+
+    chunk, _ = checked_chunk(
+        SimpleNamespace(predict=predict), {}, measured, HOLESAW, episode_start=True,
+        action_shape=(10, 7), model_label="dexmal", max_plan_rows=10, joint1_offset=offset,
+    )
+    assert seen["state"][0] == pytest.approx(-0.04 + np.pi, abs=1e-5)
+    assert measured[0] == pytest.approx(-0.04, abs=1e-6)  # caller buffer not mutated
+    assert chunk.shape == (10, 7)
+    assert chunk[0, 0] == pytest.approx(0.25, abs=1e-5)
+
+    saved = {}
+
+    class Stop(Exception):
+        pass
+
+    monkeypatch.chdir(YAM.parents[1])
+    monkeypatch.setattr("builtins.input", lambda _: "")
+    monkeypatch.setattr(managed_rollout, "record_settings", lambda p, s: (saved.update(s), (_ for _ in ()).throw(Stop()))[0])
+    args = SimpleNamespace(
+        policy_family="dexmal", control_hz=None, prefetch_lead_steps=None, plan_rows=None,
+        chunk_fusion=None, fusion_rows=None, shadow=False, instruction=HOLESAW,
+        rrd=tmp_path / "run.rrd", deployment="gentle-pig-lywk", seconds=30, noise_seed=None,
+        dexmal_holesaw=True, joint1_offset=offset,
+    )
+    with pytest.raises(Stop):
+        managed_rollout.rollout_joint_policy(
+            None, dict(state_dim=7, action_dim=7, action_horizon=10, camera_mapping={"top": "a", "left": "b"}), args
+        )
+    assert saved["committed_actions"] is False
+    assert (saved["chunk_fusion"], saved["fusion_rows"], saved["prefetch_lead_steps"], saved["plan_rows"]) == (
+        "crossfade", 3, 3, 10
+    )

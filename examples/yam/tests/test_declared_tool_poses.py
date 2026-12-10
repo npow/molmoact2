@@ -473,3 +473,54 @@ def test_holesaw_declared_poses_guards_camera_pole_and_overhead_singularity():
         for body_id in (4, 5, 6, 7, 10):
             if data.xpos[body_id, 2] > 0.08:
                 assert np.linalg.norm(data.xpos[body_id, :2] - pole_xy) > 0.12
+
+
+def test_ee50_stage_404_inspect_falls_back_to_bundled_semantics_and_auto_crossfades_non_rtc_worker(monkeypatch):
+    from types import SimpleNamespace
+    import managed_rollout
+
+    seen = {}
+
+    class FakeNonRtcHost:
+        def __init__(self, **kwargs):
+            seen["host_kwargs"] = kwargs
+            self.identity = dict(state_dim=7, action_dim=10, action_horizon=32, camera_mapping={"top": "images.middle"})
+            self._session = SimpleNamespace(grant=SimpleNamespace(io_spec=SimpleNamespace(semantics=FLUX_EE50)))
+
+        def open(self):
+            return dict(self.identity)
+
+        def supports_committed_actions(self):
+            return False
+
+        def close(self):
+            pass
+
+    reply_404 = SimpleNamespace(
+        status_code=404,
+        headers={"content-type": "application/json"},
+        text='{"message":"Model family not found"}',
+        raise_for_status=lambda: None,
+        json=lambda: {"message": "Model family not found"},
+    )
+    monkeypatch.chdir(CONFIGS.parents[2])
+    monkeypatch.setattr(managed_rollout, "Orchestral", lambda: SimpleNamespace(
+        deployments=SimpleNamespace(get=lambda _: SimpleNamespace(
+            model_id="flux3-action-hol-1fbd7f",
+            checkpoint_uri="hf://orchestrallabs/flux3-action-holesaw-yam-ee50@9d240932",
+        )),
+        _http=SimpleNamespace(post=lambda path, json=None, timeout=None: reply_404, close=lambda: None),
+    ))
+    monkeypatch.setattr("orchestral_session_bridge.OrchestralSessionHost", FakeNonRtcHost)
+    monkeypatch.setattr(managed_rollout, "probe", lambda host, fam, instr, **kw: seen.update(fam=fam, **kw))
+    monkeypatch.setattr(
+        managed_rollout, "rollout_joint_policy",
+        lambda host, ident, args: seen.update(
+            ca=args.committed_actions, fusion=args.chunk_fusion, frows=args.fusion_rows,
+        ),
+    )
+    monkeypatch.setattr("sys.argv", ["managed_rollout.py", "--deployment", "flux3-ee50-cfg1"])
+    managed_rollout.main()
+    assert seen["fam"] == managed_rollout.DECLARED_FAMILY
+    assert seen["committed_actions"] is False and seen["ca"] is False
+    assert (seen["fusion"], seen["frows"]) == ("crossfade", 6)

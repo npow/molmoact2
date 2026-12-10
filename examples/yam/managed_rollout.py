@@ -87,6 +87,24 @@ def praxis_holesaw_recipe_bimanual(checkpoint_uri):
 def praxis_holesaw_single_arm(checkpoint_uri):
     return (checkpoint_uri or "").split("@", 1)[0] == PRAXIS_HOLESAW_SINGLE_ARM_REPO
 
+
+FLUX_EE50_SEMANTICS_FILE = Path(__file__).with_name("configs") / "flux3_ee50_semantics.json"
+DEXMAL_LEGACY_PI_MARKERS = (
+    "orchestrallabs/dexmal-dw05-yam-holesaw-two-camera",
+    "dm05-holesaw-step002000",
+)
+
+
+def _ee50_checkpoint(deployment):
+    ref = ((getattr(deployment, "checkpoint_uri", "") or "") + " " + (getattr(deployment, "model_id", "") or "")).lower()
+    return "ee50" in ref
+
+
+def dexmal_legacy_pi_joint1(checkpoint_uri, model_id=""):
+    """True for Nov-21 Holesaw v1 Dexmal checkpoints trained before the left YAM waist was re-homed by -pi."""
+    ref = ((checkpoint_uri or "") + " " + (model_id or "")).lower()
+    return any(marker in ref for marker in DEXMAL_LEGACY_PI_MARKERS)
+
 original_init = ManagedTailnetNode.__init__
 original_run = TailscaleCli.run
 
@@ -180,14 +198,22 @@ def declared_semantics(client, deployment, path=None):
         "checkpointUri": deployment.checkpoint_uri, "checkpointOptions": {k: str(v) for k, v in options.items()}})
     if getattr(reply, "status_code", 200) in (400, 404):
         # (404: a private family the caller cannot inspect.) The deployment's own options do not describe its checkpoint (an imported Model keeps them on the
-        # Model record), so the control plane cannot inspect it from here: treat it as undeclared.
+        # Model record), so the control plane cannot inspect it from here: fall back to the bundled EE-50 declaration if matching, else the family tables.
         message = (reply.json() if reply.headers.get("content-type", "").startswith("application/json")
                    else {}).get("message") or reply.text
+        if _ee50_checkpoint(deployment) and FLUX_EE50_SEMANTICS_FILE.is_file():
+            print(f"[semantics] Control-plane inspect returned {reply.status_code} ({message}) for "
+                  f"{deployment.checkpoint_uri}; using {FLUX_EE50_SEMANTICS_FILE}.", flush=True)
+            return json.loads(FLUX_EE50_SEMANTICS_FILE.read_text())
         print(f"[semantics] Cannot inspect {deployment.checkpoint_uri} ({message}); "
               "using the family tables.", flush=True)
         return None
     reply.raise_for_status()
-    return (reply.json().get("ioSpec") or {}).get("semantics")
+    semantics = (reply.json().get("ioSpec") or {}).get("semantics")
+    if semantics is None and _ee50_checkpoint(deployment) and FLUX_EE50_SEMANTICS_FILE.is_file():
+        print(f"[semantics] Using {FLUX_EE50_SEMANTICS_FILE} for {deployment.checkpoint_uri}.", flush=True)
+        return json.loads(FLUX_EE50_SEMANTICS_FILE.read_text())
+    return semantics
 
 
 def declares_tool_poses(semantics):
@@ -262,7 +288,11 @@ def committed_enabled(family, args):
     # rtc.rebase_into_prefix + grip_crossfade, which overwrites rows 0..8 where Holesaw Praxis checkpoints
     # place their 0.90-1.00 red-case release pulse (crushing drop aperture to 0.14-0.28). Default off for them.
     if (
-        (getattr(args, "praxis_holesaw_single_arm", False) or getattr(args, "praxis_holesaw_recipe_bimanual", False))
+        (
+            getattr(args, "praxis_holesaw_single_arm", False)
+            or getattr(args, "praxis_holesaw_recipe_bimanual", False)
+            or getattr(args, "dexmal_holesaw", False)
+        )
         and not getattr(args, "committed_actions", False)
     ):
         return False
@@ -383,6 +413,7 @@ def rollout_joint_policy(host, identity, args):
             if not committed and (
                 family == DECLARED_FAMILY
                 or praxis_holesaw_ft
+                or getattr(args, "dexmal_holesaw", False)
                 or getattr(args, "no_committed_actions", False) and family in {
                     "praxis1", "gr00t", "molmoact2", "flux3-action", "longwam", "fastwam", "aw0", "isaac05", "dexmal",
                 }
@@ -518,6 +549,7 @@ def rollout_joint_policy(host, identity, args):
                 try:
                     predict_timeout = getattr(args, "predict_timeout", 2.5)
                     max_prediction_failures = getattr(args, "max_prediction_failures", 3)
+                    joint1_offset = float(getattr(args, "joint1_offset", 0.0))
                     timestamp_observations = (declared.episode_time if declared is not None
                                               else family in {"verne", "isaac05"})
                     state_padding = ISAAC_PARKED_RIGHT_ARM if bimanual_layout else None
@@ -544,7 +576,7 @@ def rollout_joint_policy(host, identity, args):
                                     observation_time=0.0 if timestamp_observations else None,
                                     max_plan_rows=plan_rows, history_inputs=history_inputs,
                                     state_padding=state_padding, noise_seed=args.noise_seed,
-                                    predict_timeout=warmup_timeout,
+                                    predict_timeout=warmup_timeout, joint1_offset=joint1_offset,
                                 )
                                 print(f"[{family.lower()}] Post-CAN live warmup ready in {warm_elapsed * 1000:.0f} ms.",
                                       flush=True)
@@ -589,6 +621,7 @@ def rollout_joint_policy(host, identity, args):
                             predict_timeout=predict_timeout,
                             max_prediction_failures=max_prediction_failures,
                             command_substeps=max(1, round(60 / args.control_hz)),
+                            joint1_offset=joint1_offset,
                         )
                     except KeyboardInterrupt:
                         pass
@@ -946,6 +979,9 @@ def main():
     run_recording.add_arguments(settings)
     settings.add_argument("--metrics", type=Path, help="Soak CSV path (default: yam_eval_runs/soak/gr00t_soak_<timestamp>.metrics.csv)")
     args = settings.parse_args(rollout_args)
+    committed_explicit = bool(args.committed_actions)
+    chunk_fusion_explicit = args.chunk_fusion is not None
+    fusion_rows_explicit = args.fusion_rows is not None
     args.deployment = target.deployment
     args.soak_hours = target.soak_hours
     args.policy_family = family
@@ -959,6 +995,10 @@ def main():
     holesaw_checkpoint = any(
         token in ((model_id or "") + " " + (getattr(deployment, "checkpoint_uri", "") or "")).lower()
         for token in ("holesaw", "conveyor")
+    )
+    args.dexmal_holesaw = family == "dexmal" and holesaw_checkpoint
+    args.joint1_offset = (
+        float(np.pi) if family == "dexmal" and dexmal_legacy_pi_joint1(deployment.checkpoint_uri, model_id) else 0.0
     )
     if args.instruction is None:
         args.instruction = (HOLESAW_INSTRUCTION
@@ -999,6 +1039,7 @@ def main():
             if not args.committed_actions and (
                 family == DECLARED_FAMILY
                 or praxis_holesaw_ft
+                or args.dexmal_holesaw
                 or getattr(args, "no_committed_actions", False) and family in {
                     "praxis1", "gr00t", "molmoact2", "flux3-action", "longwam", "fastwam", "aw0", "isaac05", "dexmal",
                 }
@@ -1036,8 +1077,27 @@ def main():
     )
     try:
         identity = host.open()
+        if (
+            args.committed_actions
+            and not committed_explicit
+            and family in {DECLARED_FAMILY, "flux3-action", "dexmal"}
+            and callable(getattr(host, "supports_committed_actions", None))
+            and not host.supports_committed_actions()
+        ):
+            print(f"[rtc] Worker for {target.deployment} does not advertise committed actions; "
+                  "switching to crossfade.", flush=True)
+            args.committed_actions = False
+            args.no_committed_actions = True
+            if not chunk_fusion_explicit:
+                args.chunk_fusion = "crossfade"
+            if not fusion_rows_explicit:
+                args.fusion_rows = 6 if family == DECLARED_FAMILY else 3 if family == "dexmal" else 4
         probe_state = None
         if family == DECLARED_FAMILY:
+            grant = getattr(getattr(host, "_session", None), "grant", None)
+            grant_semantics = getattr(getattr(grant, "io_spec", None), "semantics", None)
+            if target.semantics is None and declares_tool_poses(grant_semantics):
+                semantics = grant_semantics
             args.declared = holesaw_declared_poses(semantics, identity)
             if args.no_committed_actions:
                 print("Committed actions are off for this declared Worker (--no-committed-actions).", flush=True)

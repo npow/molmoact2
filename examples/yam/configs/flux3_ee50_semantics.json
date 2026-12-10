@@ -1,0 +1,15 @@
+{
+  "control_rate_hz": 30,
+  "tools": {"hand": {"urdf_sha256": "5b9ccf966aa353ccf1e82ad6e751b899333fab7c0b4d1071316172201da68c4e",
+                     "base_link": "base", "link": "gripper", "xyz": [0, 0, 0.0566829], "rpy": [0, 0, 1.5707963267948966]}},
+  "state": [
+    {"name": "tool", "kind": "tool_position", "width": 3, "tool": "hand"},
+    {"name": "rotation", "kind": "tool_rotation", "width": 3, "tool": "hand", "encoding": "axis_angle"},
+    {"name": "gripper", "kind": "gripper", "width": 1, "open_value": 1, "closed_value": 0}
+  ],
+  "action": [
+    {"name": "tool", "kind": "tool_position", "width": 3, "tool": "hand", "reference": "absolute"},
+    {"name": "rotation", "kind": "tool_rotation", "width": 6, "tool": "hand", "encoding": "matrix_rows", "reference": "absolute"},
+    {"name": "gripper", "kind": "gripper", "width": 1, "open_value": 1, "closed_value": 0, "reference": "absolute"}
+  ]
+}
