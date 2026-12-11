@@ -45,14 +45,19 @@ CONTROL_HZ_30_FAMILIES = frozenset({"flux3-action", "longwam", "rho", "aw0"})
 # the checkpoint was trained with. Only the left seven action columns ever reach the robot.
 PARKED_RIGHT_ARM_FAMILIES = frozenset({"isaac05", "aw0"})
 # Policy-class conveyor horizon law: instead of per-model magic numbers, cap open-loop execution by physical
-# belt time (~0.80 s = 12 rows at 15 Hz, ~0.67 s = 20 rows at 30 Hz, and ~0.47 s = 14 rows for unconditioned
-# 30 Hz tool-pose policies so moving-belt phase lag stays under ~1.8 cm).
+# belt time (~0.80 s = 12 rows at 15 Hz, ~0.67 s = 20 rows at 30 Hz, and ~0.80 s = 24 rows for unconditioned
+# 30 Hz tool-pose policies so P >= 2*L + 6 gives a ~0.50 s replan interval after 5 stale + 9 lead ticks without
+# phase-inverted 133 ms replanning or chopping belt jaw closures at row 13).
 TOOL_POSE_FAMILIES = frozenset({"praxis1", "verne", "rho"})
+# Checkpoints trained on full-FoV 4:3 frames letterboxed (resize_with_padding) to square rather than stretched.
+LETTERBOX_CAMERA_FAMILIES = frozenset({"rho"})
 
 
 def conveyor_plan_rows(family, control_hz, horizon, *, praxis_cold_start=False, bimanual_isaac=False):
     if family == "verne":
         return min(4, horizon)
+    if family == "gr00t":
+        return min(6, horizon)
     if praxis_cold_start:
         return min(PRAXIS_COLD_START_ROWS, horizon)
     if bimanual_isaac and family == "isaac05":
@@ -60,23 +65,24 @@ def conveyor_plan_rows(family, control_hz, horizon, *, praxis_cold_start=False, 
     if family == "praxis1":
         return horizon
     if family in TOOL_POSE_FAMILIES and control_hz >= 25:
-        return min(max(6, round(0.47 * control_hz)), horizon)
+        return min(max(6, round(0.80 * control_hz)), horizon)
     window_s = 0.67 if control_hz >= 25 else 0.80
     return min(max(4, round(window_s * control_hz)), horizon)
 
 
 DEFAULT_PLAN_ROWS = {
-    "verne": 4, "dw05": 12, "gr00t": 12, "molmoact2": 12, "fastwam": 12, "dreamzero": 12, "dexmal": 12,
-    "rho": 14, "aw0": 20, "longwam": 20, "flux3-action": 20,
+    "verne": 4, "gr00t": 6, "dw05": 12, "molmoact2": 12, "fastwam": 12, "dreamzero": 12, "dexmal": 12,
+    "rho": 24, "aw0": 20, "longwam": 20, "flux3-action": 20,
 }
 # How successive chunks are joined when --chunk-fusion is not given. `splice` waits for the queued rows to run out, so a chunk
 # that arrives after ~72 ms sat ~212 ms before use (observation-to-command 288 ms for DW05 on the robot); `crossfade` takes it
 # on arrival (140 ms). Committed actions need splice, so they always use it.
 CHUNK_FUSION_DEFAULTS = {"dw05": "crossfade", "rho": "crossfade"}
 # A fused mode lets the newest chunk replace the queued gripper plan at once, and on the robot that released the gripper early
-# (each chunk's gripper transition time jitters, so the first chunk that lands early fires it). Holding 4 slots (~267 ms at
-# 15 Hz) against opening prevents jittered early release while still letting jaw closure take effect immediately on arrival.
-HOLD_GRIPPER_ROWS = {"dw05": 4}
+# (each chunk's gripper transition time jitters, so the first chunk that lands early fires it). Holding 4 slots at 15 Hz (dw05)
+# and 6 slots at 30 Hz (rho, 200 ms) against opening prevents jittered early release / mid-pinch abort while letting jaw closure
+# take effect immediately on arrival.
+HOLD_GRIPPER_ROWS = {"dw05": 4, "rho": 6}
 PRAXIS_MAX_OBSERVED_ROWS = 19
 PRAXIS_COLD_START_ROWS = 21
 
@@ -428,19 +434,6 @@ def rollout_joint_policy(host, identity, args):
     praxis_holesaw_ft = bool(
         getattr(args, "praxis_holesaw_single_arm", False) or getattr(args, "praxis_holesaw_recipe_bimanual", False)
     )
-    plan_rows = getattr(args, "plan_rows", None) or (
-        checked_shape[0]
-        if declared is not None
-        else conveyor_plan_rows(
-            family,
-            args.control_hz,
-            checked_shape[0],
-            praxis_cold_start=praxis_holesaw_ft,
-            bimanual_isaac=bimanual_layout,
-        )
-    )
-    if plan_rows > checked_shape[0]:
-        raise SystemExit(f"--plan-rows must not exceed the chunk length ({checked_shape[0]})")
     committed = committed_enabled(family, args)
     if getattr(args, "fusion_rows", None) is None:
         args.fusion_rows = (
@@ -462,11 +455,28 @@ def rollout_joint_policy(host, identity, args):
             )
             else default_chunk_fusion(family, committed)
         )
+    plan_rows = getattr(args, "plan_rows", None) or (
+        (
+            checked_shape[0]
+            if args.chunk_fusion == "splice"
+            else min(checked_shape[0], max(6, round(0.93 * args.control_hz)))
+        )
+        if declared is not None
+        else conveyor_plan_rows(
+            family,
+            args.control_hz,
+            checked_shape[0],
+            praxis_cold_start=praxis_holesaw_ft,
+            bimanual_isaac=bimanual_layout,
+        )
+    )
+    if plan_rows > checked_shape[0]:
+        raise SystemExit(f"--plan-rows must not exceed the chunk length ({checked_shape[0]})")
     lead_steps = args.prefetch_lead_steps
     if lead_steps is None:
         default_lead = {
-            "verne": 1, "flux3-action": 4, "longwam": 6, "rho": 5, "aw0": 7,
-            "dw05": 4 if not committed else 3, "praxis1": 6, "gr00t": 3, "molmoact2": 3, "fastwam": 3,
+            "verne": 1, "gr00t": 2, "flux3-action": 4, "longwam": 6, "rho": 9, "aw0": 7,
+            "dw05": 4 if not committed else 3, "praxis1": 6, "molmoact2": 3, "fastwam": 3,
             "dreamzero": 4, "dexmal": 3,
         }.get(family, max(3, round(0.25 * args.control_hz)))
         if family == "flux3-action" and "history_rows" in identity and committed:
@@ -474,9 +484,10 @@ def rollout_joint_policy(host, identity, args):
             # lead=7 (233 ms, well inside rtc_max_prefix=16) avoids missing 30 Hz chunk boundaries.
             default_lead = 7
         if declared is not None:
-            # Spliced/committed runs queue ~0.6 s of rows; fusing runs (crossfade) blend on arrival (~180 ms predict+IK),
-            # so a 0.3 s lead (9 ticks at 30 Hz) eliminates hold ticks and phase lag while letting rows 0..28 execute.
-            lead_sec = 0.3 if args.chunk_fusion != "splice" else 0.6
+            # Spliced/committed runs queue ~0.6 s of rows; fusing runs (crossfade) blend immediately on arrival
+            # (~180 ms on cfg=1 up to ~370 ms p95 with CFG + 30 Hz IK), so a 0.5 s lead (15 ticks at 30 Hz, with
+            # 28 plan_rows >= 2*L + 2) avoids missing boundaries while adding zero extra latency on fast workers.
+            lead_sec = 0.5 if args.chunk_fusion != "splice" else 0.6
             default_lead = math.ceil(lead_sec * args.control_hz)
         lead_steps = min(default_lead, plan_rows - 1)
     if lead_steps >= plan_rows:
@@ -596,12 +607,16 @@ def rollout_joint_policy(host, identity, args):
                     timestamp_observations = (declared.episode_time if declared is not None
                                               else family in {"verne", "isaac05"})
                     state_padding = ISAAC_PARKED_RIGHT_ARM if bimanual_layout else None
+                    image_fit = "pad" if family in LETTERBOX_CAMERA_FAMILIES else "stretch"
+                    warm_call_ms = None
                     # _build_env runs after the Enter prompt and resets can_left/can_right via netlink.
                     # Send one live-camera warmup prediction before starting the rollout clock so any
                     # idle/netlink Tailnet/DERP stall is detected and redialed before tick 0.
                     if callable(getattr(env, "get_obs", None)) and callable(getattr(host.session, "predict", None)):
                         obs = env.get_obs()
-                        frames = rollout["frames_for_policy"](obs, host.session.grant.io_spec.cameras, bindings)
+                        frames = rollout["frames_for_policy"](
+                            obs, host.session.grant.io_spec.cameras, bindings, image_fit=image_fit
+                        )
                         measured = mask.validate_state(obs["joint_positions"], name="policy input state")
                         history_inputs = None
                         warm_cameras = frames
@@ -621,7 +636,8 @@ def rollout_joint_policy(host, identity, args):
                                     state_padding=state_padding, noise_seed=args.noise_seed,
                                     predict_timeout=warmup_timeout, joint1_offset=joint1_offset,
                                 )
-                                print(f"[{family.lower()}] Post-CAN live warmup ready in {warm_elapsed * 1000:.0f} ms.",
+                                warm_call_ms = warm_elapsed * 1000.0
+                                print(f"[{family.lower()}] Post-CAN live warmup ready in {warm_call_ms:.0f} ms.",
                                       flush=True)
                                 break
                             except Exception as error:
@@ -665,6 +681,8 @@ def rollout_joint_policy(host, identity, args):
                             max_prediction_failures=max_prediction_failures,
                             command_substeps=max(1, round(60 / args.control_hz)),
                             joint1_offset=joint1_offset,
+                            initial_call_ms=warm_call_ms,
+                            image_fit=image_fit,
                         )
                     except KeyboardInterrupt:
                         pass
@@ -1072,7 +1090,7 @@ def main():
     )
     if args.fusion_rows is None:
         args.fusion_rows = (
-            6 if (family == DECLARED_FAMILY and not args.committed_actions)
+            6 if (family in {DECLARED_FAMILY, "rho"} and not args.committed_actions)
             else 5 if (praxis_holesaw_ft and not args.committed_actions)
             else 3 if (family in {"gr00t", "molmoact2", "fastwam", "dexmal", "dw05"} and not args.committed_actions)
             else 4

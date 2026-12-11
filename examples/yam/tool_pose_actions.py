@@ -71,11 +71,28 @@ class ToolPoseActions:
         self._quat = np.empty(4)
         self._vec = np.empty(3)
         grasp_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "grasp_site")
-        if grasp_id >= 0 and grasp_id != self.tool:
+        tip_l = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "tip_left")
+        tip_r = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "tip_right")
+        grip_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "gripper")
+        if grasp_id >= 0:
+            if grasp_id == self.tool:
+                self._fingertip_offset_in_tool = np.zeros(3, dtype=np.float64)
+            else:
+                d0 = mujoco.MjData(self.model)
+                mujoco.mj_kinematics(self.model, d0)
+                r_tool = d0.xmat[self.tool].reshape(3, 3)
+                self._fingertip_offset_in_tool = r_tool.T @ (d0.xpos[grasp_id] - d0.xpos[self.tool])
+        elif tip_l >= 0 and tip_r >= 0 and grip_id >= 0:
             d0 = mujoco.MjData(self.model)
             mujoco.mj_kinematics(self.model, d0)
-            r_tool = d0.xmat[self.tool].reshape(3, 3)
-            self._fingertip_offset_in_tool = r_tool.T @ (d0.xpos[grasp_id] - d0.xpos[self.tool])
+            tip_vec = 0.5 * (d0.xpos[tip_l] + d0.xpos[tip_r]) - d0.xpos[grip_id]
+            norm = float(np.linalg.norm(tip_vec))
+            if norm > 1e-6:
+                p_tip = d0.xpos[grip_id] + (0.1347 / norm) * tip_vec
+                r_tool = d0.xmat[self.tool].reshape(3, 3)
+                self._fingertip_offset_in_tool = r_tool.T @ (p_tip - d0.xpos[self.tool])
+            else:
+                self._fingertip_offset_in_tool = np.zeros(3, dtype=np.float64)
         elif tool_body == "gripper":
             self._fingertip_offset_in_tool = np.array([0.0, 0.0, 0.1347], dtype=np.float64)
         else:
@@ -256,9 +273,13 @@ class ToolPoseActions:
                 trial_error = residual(trial)
                 trial_cost = objective(trial_error, trial)
                 if trial_cost < cost:
+                    step_inf = float(np.max(np.abs(trial - joints)))
                     joints, error, cost = trial, trial_error, trial_cost
                     kinematics_current = True  # the accepted trial was the last pose evaluated
                     damping = max(damping * 0.3, 1e-9)
+                    on_stop = joints[1] <= self.lower[1] + 0.05
+                    if step_inf < 1e-4 and converged(error, sub_accept if on_stop else rot_accept, rot_accept):
+                        return joints
                     break
                 damping *= 10
                 kinematics_current = False
@@ -618,10 +639,10 @@ class ConveyorToolPoseMixin:
 
 class HolesawRhoActions(ConveyorToolPoseMixin, QuatToolPoseActions):
     """Holesaw 30 Hz Rho adapter: inherits shared conveyor tool-pose Nyquist filtering & 200 ms fingertip
-    belt-trough dwell while keeping 0.5 mm interior precision and accepting ~5 deg off-manifold quaternions."""
+    belt-trough dwell while keeping 0.5 mm interior precision and accepting ~8.5 deg off-manifold quaternions."""
 
     position_tolerance = 0.0005
-    rotation_tolerance = 0.01
+    rotation_tolerance = 0.015
     accept_norm = 10.0
     sub_stop_accept_norm = 25.0
 

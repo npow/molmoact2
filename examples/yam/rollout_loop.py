@@ -34,14 +34,38 @@ CONTROL_HZ = 15  # training rate of the YAM checkpoints; one action per 15 Hz st
 ACTION_SHAPE = (16, 7)
 
 
-def frames_for_policy(obs, camera_shapes, camera_bindings=CAMERAS):
+def _resize_with_pad(image, width, height):
+    """Aspect-preserving letterbox resize centered on a zero RGB canvas (matches LeRobot/Rho resize_with_padding)."""
+    src_h, src_w = image.shape[:2]
+    if (src_h, src_w) == (height, width):
+        return np.ascontiguousarray(image)
+    scale = min(width / src_w, height / src_h)
+    nw = max(1, int(round(src_w * scale)))
+    nh = max(1, int(round(src_h * scale)))
+    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+    resized = cv2.resize(image, (nw, nh), interpolation=interp)
+    if (nh, nw) == (height, width):
+        return np.ascontiguousarray(resized)
+    canvas = np.zeros((height, width, 3), dtype=np.uint8)
+    y0 = (height - nh) // 2
+    x0 = (width - nw) // 2
+    canvas[y0:y0 + nh, x0:x0 + nw] = resized
+    return canvas
+
+
+def frames_for_policy(obs, camera_shapes, camera_bindings=CAMERAS, *, image_fit="stretch"):
+    if image_fit not in ("stretch", "pad"):
+        raise ValueError(f"Unknown image_fit {image_fit!r}; expected 'stretch' or 'pad'")
     frames = {}
     for model_camera, rig_camera in camera_bindings.items():
         image = np.asarray(obs[rig_camera])
         if image.ndim != 3 or image.shape[-1] != 3 or image.dtype != np.uint8:
             raise ValueError(f"Invalid RGB frame from {rig_camera}: {image.shape} {image.dtype}")
         height, width = camera_shapes[model_camera]
-        frames[model_camera] = cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA)
+        if image_fit == "pad":
+            frames[model_camera] = _resize_with_pad(image, width, height)
+        else:
+            frames[model_camera] = cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA)
     return frames
 
 
@@ -386,7 +410,8 @@ def run(env, session, mask, *, seconds, instruction, shadow, lead_steps=8,
         timestamp_observations=False, max_plan_rows=None, temporal_history=None, trace=None,
         state_padding=None, chunk_fusion="splice", fusion_rows=4, committed_actions=False,
         stream_observations=False, noise_seed=None, max_observed_rows=None, hold_gripper_rows=0,
-        predict_timeout=None, max_prediction_failures=0, command_substeps=1, joint1_offset=0.0):
+        predict_timeout=None, max_prediction_failures=0, command_substeps=1, joint1_offset=0.0,
+        initial_call_ms=None, image_fit="stretch"):
     if committed_actions and (chunk_fusion != "splice" or lead_steps < 1):
         raise ValueError("Committed actions require splice and at least one prefetch lead step")
     if command_substeps < 1:
@@ -453,7 +478,7 @@ def run(env, session, mask, *, seconds, instruction, shadow, lead_steps=8,
                       f"{policy_camera_names}: loop latencies are measured from the observation, "
                       f"not from capture. env timestamps: {getattr(env, 'last_frame_timestamps', None)}", flush=True)
             observation_time = observed_at - started_at if timestamp_observations else None
-            frames = frames_for_policy(obs, session.grant.io_spec.cameras, camera_bindings)
+            frames = frames_for_policy(obs, session.grant.io_spec.cameras, camera_bindings, image_fit=image_fit)
             history.append(frames)
             measured = mask.validate_state(obs["joint_positions"], name="policy input state")
             if temporal_history is not None:
@@ -490,9 +515,21 @@ def run(env, session, mask, *, seconds, instruction, shadow, lead_steps=8,
                         print(latency_line(model_label, call_ms, stage_rows), flush=True)
                     # Each command sent since the request corresponds to one row of the new
                     # plan, which starts at the observation taken for this prediction.
-                    # A missed deadline invalidates a prefetched plan. Wait for a fresh
-                    # observation instead of applying a plan computed before the hold.
-                    missed = bool(submitted_with and request_hold_ticks)
+                    # A missed deadline invalidates a spliced/committed prefetch. Under a non-RTC
+                    # fusing mode (crossfade/ensemble/rail), absorb bounded hold overruns (up to
+                    # fusion_rows ticks) by advancing the plan slot across the held ticks so stale
+                    # rows are skipped and the remaining trajectory ramps smoothly from _sent[-1]
+                    # instead of dropping the chunk and freezing for a second cold replan.
+                    absorb_late_hold = (
+                        bool(submitted_with and request_hold_ticks)
+                        and pending.fuses
+                        and not committed_actions
+                        and request_hold_ticks <= fusion_rows
+                        and len(chunk) > (pending.slot - request_slot + request_hold_ticks)
+                    )
+                    missed = bool(submitted_with and request_hold_ticks) and not absorb_late_hold
+                    if absorb_late_hold and not request_prefix_changed:
+                        pending.advance(request_hold_ticks)
                     first_row = None if missed or request_prefix_changed else pending.add(chunk, request_slot)
                     outcome = ("unreachable" if not len(chunk) else "missed_boundary" if missed
                                else "prefix_changed" if request_prefix_changed
@@ -541,11 +578,17 @@ def run(env, session, mask, *, seconds, instruction, shadow, lead_steps=8,
                         handoffs += bool(submitted_with)
                         awaiting_command = AcceptedPrediction(predictions, request_timings, prediction_stages,
                                                               request_observed_at, time.monotonic())
+            effective_lead = lead_steps
+            if pending.fuses and not committed_actions and (call_ms or initial_call_ms is not None):
+                recent_ms = call_ms[-20:] if call_ms else [float(initial_call_ms)]
+                plan_cap = max_plan_rows or action_shape[0]
+                needed_lead = math.ceil((float(np.percentile(recent_ms, 95)) / 1000.0) / period) + 2
+                effective_lead = max(lead_steps, min(needed_lead, max(lead_steps, plan_cap - 2)))
             short_truncated_plan = (
-                bool(pending) and len(pending) < lead_steps and bool(call_ms)
+                bool(pending) and len(pending) < effective_lead and bool(call_ms)
                 and len(pending) * period < min(call_ms[-3:]) / 1000.0
             )
-            if len(history) == history_size and future is None and len(pending) <= lead_steps and not short_truncated_plan:
+            if len(history) == history_size and future is None and len(pending) <= effective_lead and not short_truncated_plan:
                 cameras = (
                     {name: np.stack([history[offset - 1][name] for offset in history_offsets])
                      for name in camera_bindings}
@@ -563,7 +606,7 @@ def run(env, session, mask, *, seconds, instruction, shadow, lead_steps=8,
                 prefix = pending.committed_actions() if committed_actions and submitted_with else None
                 handle = recorder.observation(prediction=predictions + 1, queued_rows=submitted_with,
                                               committed_rows=0 if prefix is None else len(prefix),
-                                              lead_steps=lead_steps)
+                                              lead_steps=effective_lead)
                 request_timings = {}
                 request_observed_at = observed_at
                 request_captured_at = captured_at

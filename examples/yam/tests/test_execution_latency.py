@@ -458,3 +458,95 @@ def test_redial_session_transport_reopens_quic_on_same_worker_and_defers_worker_
     )
     assert redial_session_transport(session, timeout_s=2.5) is False
     assert len(created) == 1
+
+
+def test_non_rtc_crossfade_adapts_prefetch_lead_and_absorbs_late_hold_ticks(monkeypatch, capsys):
+    """Regression for hs-f3a: 325-370 ms predict+IK at 30 Hz must not drop prefetches or reset to stale row 0."""
+    import rollout_loop
+
+    sim_clock = _Clock()
+
+    class _DelayedFuture:
+        def __init__(self, ready_at, value):
+            self._ready_at = ready_at
+            self._value = value
+
+        def done(self):
+            return sim_clock.now >= self._ready_at
+
+        def result(self):
+            return self._value
+
+    class _AsyncClockPredictor:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def submit(self, function, *args, **kwargs):
+            t0 = sim_clock.now
+            _InlinePredictor.running = True
+            try:
+                value = function(*args, **kwargs)
+            finally:
+                _InlinePredictor.running = False
+            ready_at = sim_clock.now
+            sim_clock.now = t0
+            return _DelayedFuture(ready_at, value)
+
+        def shutdown(self, **kwargs):
+            pass
+
+    monkeypatch.setattr(rollout_loop, "ThreadPoolExecutor", _AsyncClockPredictor)
+    monkeypatch.setattr(rollout_loop.time, "monotonic", sim_clock.monotonic)
+    monkeypatch.setattr(rollout_loop.time, "sleep", sim_clock.sleep)
+
+    class _SlowSession:
+        grant = SimpleNamespace(io_spec=SimpleNamespace(cameras={"top": (4, 4)}))
+
+        def __init__(self, durations_s):
+            self.durations = list(durations_s)
+            self.calls = 0
+
+        def predict(self, *, state, **_kwargs):
+            idx = min(self.calls, len(self.durations) - 1)
+            self.calls += 1
+            sim_clock.now += self.durations[idx]
+            chunk = np.tile(np.asarray(state, dtype=np.float32), (32, 1))
+            chunk[:, :6] += 0.005 * np.arange(32)[:, None]
+            return SimpleNamespace(actions=chunk)
+
+    # 1) Steady 330 ms predict + 30 ms IK = 360 ms (> 9 ticks = 300 ms): initial_call_ms adapts lead so
+    #    every prefetch lands before queue drain with zero missed_boundary drops and real-time stale row offset.
+    trace = _Trace()
+    pose = _PoseActions(sim_clock)
+    rollout_loop.run(
+        _Env(), _SlowSession([0.330]), _Mask(), seconds=3.5, instruction="go", shadow=False,
+        camera_bindings={"top": "front_camera_rgb"}, history_offsets=(), control_hz=30,
+        action_shape=(32, 7), max_plan_rows=28, lead_steps=9, chunk_fusion="crossfade", fusion_rows=6,
+        committed_actions=False, pose_actions=pose, model_label="declared", trace=trace,
+        initial_call_ms=360.0,
+    )
+    out = capsys.readouterr().out
+    assert "missed_boundary" not in out
+    assert len(trace.commands) >= 5
+    # Every prefetched chunk after cold-start skips the ~11 elapsed rows instead of restarting at row 0.
+    accepted_events = [ev for ev in trace.events if "accepted starting at row" in ev]
+    assert accepted_events[0].endswith("row 0")
+    assert all(int(ev.rsplit("row ", 1)[1]) >= 10 for ev in accepted_events[1:])
+
+    # 2) Transient spike causing 2 hold ticks (<= fusion_rows=6) on a prefetched crossfade chunk is absorbed
+    #    by advancing pending.slot (+2) instead of dropping the chunk, whereas an 8-tick stall (> 6) replans.
+    sim_clock.now = 0.0
+    spike_trace = _Trace()
+    spike_pose = _PoseActions(sim_clock)
+    rollout_loop.run(
+        _Env(), _SlowSession([0.150, 0.340, 0.800, 0.150]), _Mask(), seconds=3.5, instruction="go", shadow=False,
+        camera_bindings={"top": "front_camera_rgb"}, history_offsets=(), control_hz=30,
+        action_shape=(32, 7), max_plan_rows=28, lead_steps=9, chunk_fusion="crossfade", fusion_rows=6,
+        committed_actions=False, pose_actions=spike_pose, model_label="declared", trace=spike_trace,
+    )
+    spike_out = capsys.readouterr().out
+    # Prediction 2 (340+32=372 ms vs 300 ms lead -> 2 hold ticks) is accepted at row 9+2=11, not dropped;
+    # effective_lead then adapts up to 13, and Prediction 3 (800+32=832 ms -> >6 hold ticks) triggers missed_boundary.
+    assert any("Prediction 2 accepted starting at row 1" in ev for ev in spike_trace.events)
+    assert any("Prediction 3 dropped after" in ev for ev in spike_trace.events)
+    assert "missed_boundary 1" in spike_out

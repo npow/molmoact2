@@ -92,6 +92,12 @@ class ChunkPlan:
         self._sent.append(row[:-1])
         return index, row
 
+    def advance(self, ticks=1):
+        """Advance `slot` across held ticks where wall-clock time moved without popping a row."""
+        if ticks < 0:
+            raise ValueError("ticks must not be negative")
+        self.slot += int(ticks)
+
     def committed_actions(self):
         """Snapshot the queued robot targets in execution order."""
         return np.stack([row for _, row in self._queue])

@@ -118,7 +118,7 @@ def test_verdict_waits_for_a_third_combination_even_if_it_ranks_last(third_score
     assert f"each combination needs at least {MIN_RUNS}" in line
 
 
-@pytest.mark.parametrize("lead, expected", [(None, 3), (8, 8)])
+@pytest.mark.parametrize("lead, expected", [(None, 2), (5, 5)])
 def test_joint_rollout_records_resolved_prefetch_lead(lead, expected, tmp_path, monkeypatch):
     import managed_rollout
 

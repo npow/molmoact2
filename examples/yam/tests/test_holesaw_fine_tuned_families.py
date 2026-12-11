@@ -277,13 +277,13 @@ def test_policy_family_selection(model, family):
 
 
 @pytest.mark.parametrize("family, identity, hz, lead, rows", [
-    ("rho", dict(state_dim=8, action_dim=8, action_horizon=32), 30, 5, 14),
+    ("rho", dict(state_dim=8, action_dim=8, action_horizon=32), 30, 9, 24),
     ("aw0", dict(state_dim=14, action_dim=14, action_horizon=32), 30, 7, 20),
     ("dreamzero", dict(state_dim=7, action_dim=7, action_horizon=24), 15, 4, 12),
     ("fastwam", dict(state_dim=7, action_dim=7, action_horizon=32), 15, 3, 12),
     ("dw05", dict(state_dim=7, action_dim=7, action_horizon=32), 15, 3, 12),
     ("praxis1", dict(state_dim=16, action_dim=26, action_horizon=24), 15, 6, 24),
-    ("gr00t", dict(state_dim=7, action_dim=7, action_horizon=16), 15, 3, 12),
+    ("gr00t", dict(state_dim=7, action_dim=7, action_horizon=16), 15, 2, 6),
     ("molmoact2", dict(state_dim=7, action_dim=7, action_horizon=16), 15, 3, 12),
     ("longwam", dict(state_dim=7, action_dim=7, action_horizon=32), 30, 6, 20),
     ("flux3-action", dict(state_dim=7, action_dim=7, action_horizon=32), 30, 4, 20),
@@ -653,8 +653,13 @@ def test_single_arm_praxis_defaults_to_crossfade_21_rows_without_worker_committe
     assert opted_in["chunk_fusion"] == "splice"
 
 
-@pytest.mark.parametrize("family", ["gr00t", "molmoact2"])
-def test_gr00t_and_molmoact2_support_no_committed_actions_crossfade(family, tmp_path, monkeypatch):
+@pytest.mark.parametrize("family, expected_lead, expected_rows", [
+    ("gr00t", 2, 6),
+    ("molmoact2", 3, 12),
+])
+def test_gr00t_and_molmoact2_support_no_committed_actions_crossfade(
+    family, expected_lead, expected_rows, tmp_path, monkeypatch
+):
     saved = {}
 
     class Stop(Exception):
@@ -680,8 +685,8 @@ def test_gr00t_and_molmoact2_support_no_committed_actions_crossfade(family, tmp_
     assert saved["committed_actions"] is False
     assert saved["chunk_fusion"] == "crossfade"
     assert saved["fusion_rows"] == 3
-    assert saved["prefetch_lead_steps"] == 3
-    assert saved["plan_rows"] == 12
+    assert saved["prefetch_lead_steps"] == expected_lead
+    assert saved["plan_rows"] == expected_rows
 
 
 def test_holesaw_rho_actions_keeps_off_manifold_and_sub_stop_chunks_whole():
@@ -862,5 +867,120 @@ def test_conveyor_tool_pose_class_unifies_nyquist_and_fingertip_dwell_across_pra
     rho_out = rho.smooth_pose_chunk(rho_rows)
     assert np.max(rho_out[3:10, 2]) <= np.min(rho_out[1:10, 2]) + 1e-6
     assert eye is not None
+
+
+def test_rho_letterboxes_4x3_cameras_and_avoids_phase_inverted_zigzag(tmp_path, monkeypatch):
+    from chunk_fusion import ChunkPlan
+    from rollout_loop import frames_for_policy
+
+    # 1) 640x480 -> 256x256 letterbox preserves 4:3 geometry in the center 192 rows with 32-px black bars.
+    raw = np.full((480, 640, 3), 200, dtype=np.uint8)
+    obs = {"front_camera_rgb": raw, "left_camera_rgb": raw}
+    shapes = {"observation.image.0": (256, 256), "observation.image.1": (256, 256)}
+    bindings = {"observation.image.0": "front_camera_rgb", "observation.image.1": "left_camera_rgb"}
+    padded = frames_for_policy(obs, shapes, bindings, image_fit="pad")["observation.image.0"]
+    stretched = frames_for_policy(obs, shapes, bindings, image_fit="stretch")["observation.image.0"]
+    assert padded.shape == (256, 256, 3) and stretched.shape == (256, 256, 3)
+    assert np.all(padded[:32] == 0) and np.all(padded[224:] == 0)
+    assert np.all(padded[32:224] == 200)
+    assert np.all(stretched == 200)
+
+    # 2) CLI defaults for hs-rho resolve to 24 plan rows, lead 9, 6-row crossfade, and 6-row gripper hold.
+    saved = {}
+
+    class Stop(Exception):
+        pass
+
+    monkeypatch.chdir(YAM.parents[1])
+    monkeypatch.setattr("builtins.input", lambda _: "")
+    monkeypatch.setattr(sys, "argv", ["managed_rollout.py", "--deployment", "hs-rho"])
+    monkeypatch.setattr(
+        managed_rollout,
+        "Orchestral",
+        lambda: SimpleNamespace(
+            deployments=SimpleNamespace(
+                get=lambda _: SimpleNamespace(
+                    model_id="rho-yam-holesaw-678834",
+                    checkpoint_uri="hf://orchestrallabs/rho-yam-holesaw-conveyor-2cam",
+                )
+            ),
+            _http=SimpleNamespace(
+                post=lambda *a, **k: SimpleNamespace(status_code=404, headers={}, text="not found"),
+                close=lambda: None,
+            ),
+        ),
+    )
+
+    class FakeHost:
+        def __init__(self, **kwargs):
+            self.identity = dict(state_dim=8, action_dim=8, action_horizon=32, camera_mapping={"top": "a", "left": "b"})
+
+        def open(self):
+            return self.identity
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("orchestral_session_bridge.OrchestralSessionHost", FakeHost)
+    monkeypatch.setattr(managed_rollout, "probe", lambda *a, **k: None)
+    monkeypatch.setattr(
+        managed_rollout, "record_settings", lambda p, s: (saved.update(s), (_ for _ in ()).throw(Stop()))[0]
+    )
+    with pytest.raises(Stop):
+        managed_rollout.main()
+    assert saved["committed_actions"] is False
+    assert saved["chunk_fusion"] == "crossfade"
+    assert saved["fusion_rows"] == 6
+    assert saved["prefetch_lead_steps"] == 9
+    assert saved["plan_rows"] == 24
+    assert managed_rollout.HOLD_GRIPPER_ROWS["rho"] == 6
+    assert "rho" in managed_rollout.LETTERBOX_CAMERA_FAMILIES
+
+    # 3) Under 5-tick 30 Hz inference latency + follower PD lag, (P=24, L=9, F=6, hold_g=6) eliminates
+    # queue exhaustion and settles onto the chosen mode instead of oscillating +/-0.10 rad every chunk.
+    def simulate_bimodal(plan_rows, lead_steps, fusion_rows, hold_g):
+        plan = ChunkPlan("crossfade", blend_rows=fusion_rows, hold_gripper_rows=hold_g)
+        q_meas = np.zeros(7, dtype=np.float32)
+        q_meas[6] = 1.0
+        in_flight = None
+        cmds = []
+        holds = 0
+        req_count = 0
+        for tick in range(90):
+            if in_flight is not None and tick >= in_flight[0]:
+                _, chunk, req_slot = in_flight
+                in_flight = None
+                plan.add(chunk, req_slot)
+            if in_flight is None and len(plan) <= lead_steps:
+                # Policy commits to whichever branch (+0.10 or -0.10) measured state is closer to;
+                # chunk 1 picks +0.10 and chunk 2 jitters to -0.10 to test phase-lag limit cycles.
+                target_y = -0.10 if req_count == 1 else (0.10 if (req_count == 0 or q_meas[0] >= 0.0) else -0.10)
+                c = np.zeros((plan_rows, 7), dtype=np.float32)
+                c[:, 0] = np.linspace(float(q_meas[0]), target_y, plan_rows)
+                c[:, 6] = 0.95 if req_count == 1 else np.where(np.arange(plan_rows) >= 6, 0.02, 0.95)
+                in_flight = (tick + 5, c, plan.slot)
+                req_count += 1
+            if plan:
+                _, row = plan.pop()
+                cmds.append(row.copy())
+                # First-order follower PD lag (~4 ticks time constant at 30 Hz).
+                q_meas[:6] += 0.25 * (row[:6] - q_meas[:6])
+                q_meas[6] = row[6]
+            else:
+                holds += 1
+        arr = np.asarray(cmds)
+        tail = arr[-35:, 0]
+        zero_crossings = int(np.sum(tail[:-1] * tail[1:] < 0))
+        return holds, zero_crossings, float(np.ptp(tail)), arr
+
+    old_holds, old_crossings, old_ptp, _ = simulate_bimodal(14, 5, 4, 0)
+    new_holds, new_crossings, new_ptp, new_arr = simulate_bimodal(24, 9, 6, 6)
+    assert old_crossings >= 4 and old_ptp > 0.15  # old (P=14, L=5) locks into a +/-0.10 limit cycle
+    assert new_holds == 5  # only the 5 cold-start ticks before chunk 1 arrives; 0 steady-state holds
+    assert new_crossings == 0 and new_ptp < 0.025  # settles cleanly onto one branch without zigzagging
+    # Once chunk 1 closes the gripper at row 10, hold_gripper_rows=6 blocks jittered mid-pinch reopening.
+    closed_at = int(np.argmax(new_arr[:, 6] < 0.1))
+    assert np.all(new_arr[closed_at:closed_at + 6, 6] < 0.1)
+
 
 

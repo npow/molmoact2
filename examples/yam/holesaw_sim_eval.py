@@ -979,17 +979,25 @@ def _format_praxis_sim_frames(
     images_by_role: Dict[str, np.ndarray],
     camera_mapping: Dict[str, str],
     camera_shapes: Dict[str, Tuple[int, int]],
+    *,
+    letterbox: bool = False,
 ) -> Dict[str, np.ndarray]:
-    """Crop 640x480 sim renders to the 15 Hz Holesaw training crop (rows 40:440 -> 640x400) and resize cleanly."""
+    """Format 640x480 sim renders: letterbox full 4:3 FoV for resize_with_padding checkpoints (Rho), or apply
+    the 15 Hz Holesaw training crop (rows 40:440 -> 640x400) and resize cleanly."""
+    from rollout_loop import _resize_with_pad
+
     formatted: Dict[str, np.ndarray] = {}
     for role, model_cam in camera_mapping.items():
         raw = np.asarray(images_by_role[role], dtype=np.uint8)
-        if raw.shape[:2] == (480, 640):
-            raw = raw[40:440, :]
         target_h, target_w = camera_shapes[model_cam]
-        formatted[model_cam] = np.ascontiguousarray(
-            cv2.resize(raw, (int(target_w), int(target_h)), interpolation=cv2.INTER_AREA)
-        )
+        if letterbox:
+            formatted[model_cam] = _resize_with_pad(raw, int(target_w), int(target_h))
+        else:
+            if raw.shape[:2] == (480, 640):
+                raw = raw[40:440, :]
+            formatted[model_cam] = np.ascontiguousarray(
+                cv2.resize(raw, (int(target_w), int(target_h)), interpolation=cv2.INTER_AREA)
+            )
     return formatted
 
 
@@ -1151,6 +1159,7 @@ def run_policy_simulation(
             HOLD_GRIPPER_ROWS,
             ISAAC_BIMANUAL_CONTROL_HZ,
             ISAAC_PARKED_RIGHT_ARM,
+            LETTERBOX_CAMERA_FAMILIES,
             PARKED_RIGHT_ARM_FAMILIES,
             conveyor_plan_rows,
             dexmal_legacy_pi_joint1,
@@ -1239,7 +1248,7 @@ def run_policy_simulation(
         if plan_rows is not None:
             eff_plan_rows = int(plan_rows)
         elif declared is not None:
-            eff_plan_rows = horizon
+            eff_plan_rows = horizon if use_committed else min(horizon, max(6, round(0.93 * hz)))
         else:
             eff_plan_rows = conveyor_plan_rows(
                 fam, hz, horizon, praxis_cold_start=praxis_ft, bimanual_isaac=bimanual_14
@@ -1253,13 +1262,13 @@ def run_policy_simulation(
         if prefetch_lead_steps is not None:
             lead = int(prefetch_lead_steps)
         elif declared is not None:
-            lead = min(int(round((0.6 if use_committed else 0.3) * hz)), eff_plan_rows - 1)
+            lead = min(int(math.ceil((0.6 if use_committed else 0.5) * hz)), eff_plan_rows - 1)
         elif policy_adapter == "pi05_yam_red_cap":
             lead = min(4, eff_plan_rows - 1) if use_committed else 0
         else:
             default_lead = {
-                "verne": 1, "flux3-action": 4, "longwam": 6, "rho": 5, "aw0": 7,
-                "dw05": 4 if not use_committed else 3, "praxis1": 6, "gr00t": 3, "molmoact2": 3, "fastwam": 3,
+                "verne": 1, "gr00t": 2, "flux3-action": 4, "longwam": 6, "rho": 9, "aw0": 7,
+                "dw05": 4 if not use_committed else 3, "praxis1": 6, "molmoact2": 3, "fastwam": 3,
                 "dreamzero": 4, "dexmal": 3,
             }.get(fam, max(3, round(0.25 * hz)))
             if fam == "flux3-action" and "history_rows" in identity and use_committed:
@@ -1313,7 +1322,9 @@ def run_policy_simulation(
                     renderer.update_scene(data, camera=role_to_sim_cam[role])
                     images_tick[role] = renderer.render().copy()
                 cam_shapes = dict(host.session.grant.io_spec.cameras)
-                formatted_tick = _format_praxis_sim_frames(images_tick, identity["camera_mapping"], cam_shapes)
+                formatted_tick = _format_praxis_sim_frames(
+                    images_tick, identity["camera_mapping"], cam_shapes, letterbox=(fam in LETTERBOX_CAMERA_FAMILIES)
+                )
                 temporal_history.observe(formatted_tick, q_meas)
 
             queued_len = len(chunk_plan) if chunk_plan is not None else len(queued)
@@ -1340,7 +1351,9 @@ def run_policy_simulation(
                 else:
                     assert chunk_plan is not None
                     cam_shapes = dict(host.session.grant.io_spec.cameras)
-                    policy_cams = _format_praxis_sim_frames(images, identity["camera_mapping"], cam_shapes)
+                    policy_cams = _format_praxis_sim_frames(
+                        images, identity["camera_mapping"], cam_shapes, letterbox=(fam in LETTERBOX_CAMERA_FAMILIES)
+                    )
                     history_inputs = None
                     if temporal_history is not None:
                         policy_cams, history_inputs = temporal_history.inputs()
@@ -1388,7 +1401,9 @@ def run_policy_simulation(
                     renderer.update_scene(data, camera=role_to_sim_cam[role])
                     images[role] = renderer.render().copy()
                 cam_shapes = dict(host.session.grant.io_spec.cameras)
-                obs_cams = _format_praxis_sim_frames(images, identity["camera_mapping"], cam_shapes)
+                obs_cams = _format_praxis_sim_frames(
+                    images, identity["camera_mapping"], cam_shapes, letterbox=(fam in LETTERBOX_CAMERA_FAMILIES)
+                )
                 obs_state = pose_actions.state(q_meas, matrix_policy=(fam == "praxis1")) if pose_actions else q_meas.copy()
                 if joint1_offset and pose_actions is None:
                     obs_state[0] += joint1_offset

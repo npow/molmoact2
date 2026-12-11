@@ -415,7 +415,7 @@ def test_declared_deployment_accepts_no_committed_actions_opt_out(monkeypatch):
         assert seen["committed_actions"] is expected and seen["args_ca"] is expected
 
 
-def test_no_committed_actions_declared_rollout_defaults_to_crossfade_and_300ms_prefetch(tmp_path, monkeypatch):
+def test_no_committed_actions_declared_rollout_defaults_to_crossfade_and_500ms_prefetch(tmp_path, monkeypatch):
     from types import SimpleNamespace
     import managed_rollout
 
@@ -441,7 +441,24 @@ def test_no_committed_actions_declared_rollout_defaults_to_crossfade_and_300ms_p
     )
     with pytest.raises(Saved):
         managed_rollout.rollout_joint_policy(None, identity, args)
-    assert (saved["chunk_fusion"], saved["fusion_rows"], saved["prefetch_lead_steps"]) == ("crossfade", 6, 9)
+    assert (
+        saved["chunk_fusion"], saved["fusion_rows"], saved["prefetch_lead_steps"], saved["plan_rows"]
+    ) == ("crossfade", 6, 15, 28)
+
+    # Committed/spliced declared runs keep the full 32-row chunk and 0.6 s (18-row) lead.
+    saved.clear()
+    rtc_args = SimpleNamespace(
+        policy_family=managed_rollout.DECLARED_FAMILY, control_hz=None, prefetch_lead_steps=None,
+        plan_rows=None, chunk_fusion=None, fusion_rows=None, shadow=False, instruction="pick",
+        rrd=tmp_path / "run_rtc.rrd", deployment="d", seconds=30, noise_seed=None,
+        committed_actions=True, no_committed_actions=False,
+        declared=managed_rollout.holesaw_declared_poses(FLUX_EE50, identity),
+    )
+    with pytest.raises(Saved):
+        managed_rollout.rollout_joint_policy(None, identity, rtc_args)
+    assert (
+        saved["chunk_fusion"], saved["fusion_rows"], saved["prefetch_lead_steps"], saved["plan_rows"]
+    ) == ("splice", 4, 18, 32)
 
 
 def test_holesaw_declared_poses_guards_camera_pole_and_overhead_singularity():
@@ -562,4 +579,39 @@ def test_holesaw_declared_poses_applies_conveyor_nyquist_filter_and_belt_trough_
     # Rows 8..14 (6-tick = 200 ms dwell at 30 Hz) hold flat at the smoothed trough instead of lifting to raw_pos[9:].
     np.testing.assert_allclose(fk_pos[8:15, 2], fk_pos[8, 2], atol=1e-3)
     assert np.max(fk_pos[8:15, 2]) < float(raw_pos[9, 2]) - 0.050
+
+
+def test_flux_ee50_declared_poses_resolves_fingertip_offset_and_holds_belt_trough_dwell():
+    import managed_rollout
+
+    ee50_poses = managed_rollout.holesaw_declared_poses(
+        FLUX_EE50, dict(state_dim=7, action_dim=10, action_horizon=32)
+    )
+    # i2rt_yam_v1.urdf has no grasp_site link (-Z of gripper points along tip_left/tip_right, and declared_tool sits
+    # at +0.0566829 behind gripper), so the physical fingertip grasp center is -0.1913829 m along tool Z.
+    np.testing.assert_allclose(
+        ee50_poses.kinematics._fingertip_offset_in_tool,
+        [0.0, 0.0, -(0.0566829 + 0.1347)],
+        atol=1e-5,
+    )
+
+    hover_q = np.array([0.05, 1.85, 1.50, -0.50, 0.0, 0.0, 1.0], dtype=np.float64)
+    trough_q = np.array([0.05, 2.20, 1.50, -0.50, 0.0, 0.0, 0.0], dtype=np.float64)
+    lift_q = np.array([0.05, 2.00, 1.50, -0.50, 0.0, 0.0, 0.0], dtype=np.float64)
+    joint_traj = np.vstack([
+        np.linspace(hover_q, trough_q, 9),
+        np.linspace(lift_q, hover_q, 23),
+    ])
+    joint_traj[:8, 6] = 1.0
+    joint_traj[8:, 6] = 0.0
+    wire = ee50_poses.committed(joint_traj)
+    raw_pos, _ = ee50_poses._poses(joint_traj)
+    # Declared tool Z stays ~0.10-0.19 m (> 0.035 m), while physical fingertip Z dips below 0.02 m on the belt.
+    assert float(raw_pos[8, 2]) > 0.080
+    solved = ee50_poses.actions(wire, hover_q)
+    assert solved.shape == (32, 7)
+    fk_pos, fk_rot = ee50_poses._poses(solved)
+    tip_z = (fk_pos + np.einsum("nij,j->ni", fk_rot, ee50_poses.kinematics._fingertip_offset_in_tool))[:, 2]
+    np.testing.assert_allclose(tip_z[8:15], tip_z[8], atol=2e-3)
+    assert float(np.max(fk_pos[8:15, 2])) < float(raw_pos[9, 2]) - 0.045
 
