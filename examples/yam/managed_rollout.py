@@ -74,9 +74,9 @@ DEFAULT_PLAN_ROWS = {
 # on arrival (140 ms). Committed actions need splice, so they always use it.
 CHUNK_FUSION_DEFAULTS = {"dw05": "crossfade", "rho": "crossfade"}
 # A fused mode lets the newest chunk replace the queued gripper plan at once, and on the robot that released the gripper early
-# (each chunk's gripper transition time jitters, so the first chunk that lands early fires it). Keeping 2 slots (~133 ms at 15 Hz)
-# prevents jittered early release without delaying belt jaw closure by 267 ms.
-HOLD_GRIPPER_ROWS = {"dw05": 2}
+# (each chunk's gripper transition time jitters, so the first chunk that lands early fires it). Holding 4 slots (~267 ms at
+# 15 Hz) against opening prevents jittered early release while still letting jaw closure take effect immediately on arrival.
+HOLD_GRIPPER_ROWS = {"dw05": 4}
 PRAXIS_MAX_OBSERVED_ROWS = 19
 PRAXIS_COLD_START_ROWS = 21
 
@@ -329,6 +329,7 @@ def committed_enabled(family, args):
             getattr(args, "praxis_holesaw_single_arm", False)
             or getattr(args, "praxis_holesaw_recipe_bimanual", False)
             or getattr(args, "dexmal_holesaw", False)
+            or getattr(args, "dw05_holesaw", False)
         )
         and not getattr(args, "committed_actions", False)
     ):
@@ -455,6 +456,7 @@ def rollout_joint_policy(host, identity, args):
                 family == DECLARED_FAMILY
                 or praxis_holesaw_ft
                 or getattr(args, "dexmal_holesaw", False)
+                or getattr(args, "dw05_holesaw", False)
                 or family in CHUNK_FUSION_DEFAULTS
                 or getattr(args, "no_committed_actions", False)
             )
@@ -1038,6 +1040,7 @@ def main():
         for token in ("holesaw", "conveyor")
     )
     args.dexmal_holesaw = family == "dexmal" and holesaw_checkpoint
+    args.dw05_holesaw = family == "dw05" and holesaw_checkpoint
     args.joint1_offset = (
         float(np.pi) if family == "dexmal" and dexmal_legacy_pi_joint1(deployment.checkpoint_uri, model_id) else 0.0
     )
@@ -1071,7 +1074,7 @@ def main():
         args.fusion_rows = (
             6 if (family == DECLARED_FAMILY and not args.committed_actions)
             else 5 if (praxis_holesaw_ft and not args.committed_actions)
-            else 3 if (family in {"gr00t", "molmoact2", "fastwam", "dexmal"} and not args.committed_actions)
+            else 3 if (family in {"gr00t", "molmoact2", "fastwam", "dexmal", "dw05"} and not args.committed_actions)
             else 4
         )
     if args.chunk_fusion is None:
@@ -1081,6 +1084,7 @@ def main():
                 family == DECLARED_FAMILY
                 or praxis_holesaw_ft
                 or args.dexmal_holesaw
+                or args.dw05_holesaw
                 or getattr(args, "no_committed_actions", False) and family in {
                     "praxis1", "gr00t", "molmoact2", "flux3-action", "longwam", "fastwam", "aw0", "isaac05", "dexmal",
                 }

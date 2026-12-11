@@ -66,8 +66,8 @@ class ChunkPlan:
         self.mode = mode
         self.blend_rows = blend_rows
         # The gripper is never blended, but by default every new chunk replaces the queued gripper plan at once, so the
-        # first chunk whose jittered transition lands early fires it. With hold_gripper_rows=N the next N queued slots keep
-        # the gripper the queued plan already had; only slots beyond follow the newest chunk (joints still fuse).
+        # first chunk whose jittered transition lands early fires the release. With hold_gripper_rows=N the next N queued
+        # slots resist opening (keep a more-closed queued gripper), while closing still takes effect immediately.
         if hold_gripper_rows < 0:
             raise ValueError("hold_gripper_rows must not be negative")
         self.hold_gripper_rows = hold_gripper_rows
@@ -111,7 +111,8 @@ class ChunkPlan:
 
     def _replace(self, rows, first_index):
         for k in range(min(self.hold_gripper_rows, len(rows), len(self._queue))):
-            rows[k, -1] = self._queue[k][1][-1]
+            if self._queue[k][1][-1] < rows[k, -1]:
+                rows[k, -1] = self._queue[k][1][-1]
         self._queue = deque(enumerate(rows, start=first_index))
 
     def _splice(self, chunk, stale):

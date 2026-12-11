@@ -71,6 +71,18 @@ def test_splice_is_unaffected_by_the_hold():
     assert grippers == [0.0] * 8 + [1.0] * 8
 
 
+@pytest.mark.parametrize("mode", ["crossfade", "ensemble", "rail"])
+def test_hold_gripper_rows_never_delays_jaw_closure(mode):
+    # Closing onto a moving conveyor target must fire immediately on arrival even when hold_gripper_rows > 0.
+    plan = ChunkPlan(mode, blend_rows=4, hold_gripper_rows=4)
+    plan.add(ramp(0.0, gripper=1.0), 0)
+    for _ in range(2):
+        plan.pop()
+    plan.add(ramp(0.07, gripper=0.0), 2)
+    rows = np.array([row for _, row in drain(plan)])
+    np.testing.assert_array_equal(rows[:, 6], 0.0)
+
+
 def test_hold_gripper_rows_must_not_be_negative():
     with pytest.raises(ValueError, match="hold_gripper_rows"):
         ChunkPlan("crossfade", hold_gripper_rows=-1)

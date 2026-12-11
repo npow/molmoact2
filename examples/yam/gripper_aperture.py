@@ -10,6 +10,14 @@ _STRICT_BOUNDS = {
     "gr00t": (-0.05, 1.05),
 }
 
+# Checkpoints whose gripper head predicts the stalled follower encoder aperture (object width in ~[0.16, 0.48] on
+# hardware, up to ~0.55 on 52 mm sim cylinders) rather than a teleop leader squeeze command (~0.0). Below ``knee``
+# (0.62) commands ramp smoothly down to 0.0 at ``close_below`` (0.48) to drive full closing speed and 50 N PD clamping
+# torque through lift and carry, while keeping ``g >= knee`` exact so pre-grasp descent never slams shut early.
+STATE_GRIPPER_OVERDRIVE = {
+    "dw05": (0.48, 0.62),
+}
+
 
 def clip_predicted_aperture(gripper, model_label, *, tolerance=None):
     if not np.isfinite(gripper).all():
@@ -27,3 +35,17 @@ def clip_predicted_aperture(gripper, model_label, *, tolerance=None):
             f"{gripper.max():.4f}, outside the accepted aperture range [{lower:.2f}, {upper:.2f}]"
         )
     return np.clip(gripper, 0, 1)
+
+
+def command_gripper_aperture(gripper, model_label):
+    """Map a clipped [0, 1] policy gripper prediction to a motor aperture command in [0, 1]."""
+    bounds = STATE_GRIPPER_OVERDRIVE.get((model_label or "").lower())
+    if bounds is None:
+        return gripper
+    arr = np.asarray(gripper)
+    close_below, knee = bounds
+    ramp = knee * np.clip((arr - close_below) / (knee - close_below), 0.0, 1.0)
+    out = np.where(arr >= knee, arr, ramp)
+    if np.isscalar(gripper) or arr.ndim == 0:
+        return float(out)
+    return out.astype(arr.dtype, copy=False)

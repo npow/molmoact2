@@ -1144,6 +1144,7 @@ def run_policy_simulation(
     try:
         identity = host.open()
         from chunk_fusion import ChunkPlan
+        from gripper_aperture import command_gripper_aperture
         from managed_rollout import (
             COMMITTED_ACTIONS_DEFAULT_OFF,
             CONTROL_HZ_30_FAMILIES,
@@ -1405,7 +1406,7 @@ def run_policy_simulation(
             # Apply the live rollout's 0.5 rad encoder-lead delta cap + joint limits.
             delta = np.clip(q7_cmd[:6] - q_meas[:6], -0.5, 0.5)
             q6_safe = np.clip(q_meas[:6] + delta, YAM_JOINT_MIN, YAM_JOINT_MAX)
-            g_safe = float(np.clip(q7_cmd[6], 0.0, 1.0))
+            g_safe = float(np.clip(command_gripper_aperture(q7_cmd[6], fam), 0.0, 1.0))
             if temporal_history is not None:
                 temporal_history.commanded(np.r_[q6_safe, g_safe].astype(np.float32))
             data.ctrl[6] = FINGER_MAX_Q * g_safe

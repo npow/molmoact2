@@ -24,7 +24,7 @@ import rerun.blueprint as rrb
 from chunk_fusion import MODES as CHUNK_FUSION_MODES, ChunkPlan
 from committed_range import gr00t_conditioning_prefix, smooth_committed_joint_handoff
 from frame_capture_time import session_capture_time
-from gripper_aperture import clip_predicted_aperture
+from gripper_aperture import clip_predicted_aperture, command_gripper_aperture
 from orchestral_session_bridge import redial_session_transport
 from rollout_trace import COMMAND_STAGES, PREDICTION_OUTCOMES, PREDICTION_STAGES, TICK_STAGE, RolloutTrace
 import run_recording
@@ -610,8 +610,10 @@ def run(env, session, mask, *, seconds, instruction, shadow, lead_steps=8,
                 row_index, row = pending.pop()
                 if not shadow:
                     measured = mask.validate_state(env.get_robot_state()["joint_positions"], name="measured state")
+                    motor_row = row.copy()
+                    motor_row[6] = command_gripper_aperture(motor_row[6], model_label)
                     target = measured.copy()
-                    target[:7] = row
+                    target[:7] = motor_row
                     command = mask.command_target(target, measured)
                     if command_substeps > 1 and last_command is not None:
                         substep_prev = last_command.copy()
@@ -624,12 +626,12 @@ def run(env, session, mask, *, seconds, instruction, shadow, lead_steps=8,
                     else:
                         env.step_command_only(command, wait=False)
                     last_command = command.copy()
-                    recorder.commanded(tick, command, chunk=active_prediction, row=row_index,
-                                       clipped=not np.allclose(command[:7], row, rtol=0, atol=1e-6))
+                    clipped = not np.allclose(command[:7], motor_row, rtol=0, atol=1e-6)
+                    recorder.commanded(tick, command, chunk=active_prediction, row=row_index, clipped=clipped)
                     if committed_actions and future is not None and submitted_with:
                         # The hardware limit takes precedence. Replan from fresh feedback if a conditioned
                         # target had to change, instead of applying a suffix based on a different command.
-                        request_prefix_changed |= not np.allclose(command[:7], row, rtol=0, atol=1e-6)
+                        request_prefix_changed |= clipped
                     if temporal_history is not None:
                         temporal_history.commanded(command[:7])
                 rows += 1
