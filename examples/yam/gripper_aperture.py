@@ -1,6 +1,6 @@
 """Convert predicted YAM gripper apertures to commands in [0, 1]."""
-import numpy as np
 
+import numpy as np
 
 # Models whose output head is bounded strictly near [0, 1] (e.g. sigmoid / quantized) rather than an
 # unconstrained continuous diffusion/flow/autoregressive linear projection. Every other continuous [0, 1]
@@ -17,6 +17,7 @@ _STRICT_BOUNDS = {
 STATE_GRIPPER_OVERDRIVE = {
     "dw05": (0.48, 0.62),
 }
+_STALLED_APERTURE_BOUNDS = (0.48, 0.62)
 
 
 def clip_predicted_aperture(gripper, model_label, *, tolerance=None):
@@ -37,9 +38,14 @@ def clip_predicted_aperture(gripper, model_label, *, tolerance=None):
     return np.clip(gripper, 0, 1)
 
 
-def command_gripper_aperture(gripper, model_label):
+def command_gripper_aperture(gripper, model_label, *, target_kind=None):
     """Map a clipped [0, 1] policy gripper prediction to a motor aperture command in [0, 1]."""
-    bounds = STATE_GRIPPER_OVERDRIVE.get((model_label or "").lower())
+    if target_kind == "stalled_aperture":
+        bounds = _STALLED_APERTURE_BOUNDS
+    elif target_kind == "command":
+        bounds = None
+    else:
+        bounds = STATE_GRIPPER_OVERDRIVE.get((model_label or "").lower())
     if bounds is None:
         return gripper
     arr = np.asarray(gripper)

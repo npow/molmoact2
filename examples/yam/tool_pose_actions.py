@@ -196,10 +196,12 @@ class ToolPoseActions:
         case this does not reach, so a target is reachable exactly when it was before.
         """
         position_tolerance, rotation_tolerance = self.position_tolerance, self.rotation_tolerance
+        inv_pos = 1.0 / position_tolerance
+        inv_rot = 1.0 / rotation_tolerance
         rot_accept = self.accept_norm * self.accept_norm
         sub_norm = self.accept_norm if self.sub_stop_accept_norm is None else self.sub_stop_accept_norm
         sub_accept = sub_norm * sub_norm
-        scale = np.r_[np.full(3, 1 / position_tolerance), np.full(3, 1 / rotation_tolerance)]
+        jacobian = np.empty((6, 6), dtype=np.float64)
         w0, w3 = gimbal_weights
         ws2 = float(step_weight * step_weight) if step_weight > 0 else 0.0
         q0_ref = float(np.clip(0.0, lower[0], upper[0])) if w0 > 0 else 0.0
@@ -207,10 +209,10 @@ class ToolPoseActions:
 
         def residual(joints):
             position, rotation = self._pose(data, joints)
-            return np.concatenate((
-                (target_position - position) / position_tolerance,
-                self._rotvec(target_rotation @ rotation.T) / rotation_tolerance,
-            ))
+            err = np.empty(6, dtype=np.float64)
+            err[:3] = (target_position - position) * inv_pos
+            err[3:] = self._rotvec(target_rotation @ rotation.T) * inv_rot
+            return err
 
         def objective(err, q):
             val = float(err @ err)
@@ -236,11 +238,12 @@ class ToolPoseActions:
         for iter_idx in range(25):
             if w0 <= 0 and ws2 <= 0 and converged(error, 0.01, 0.01):
                 break
-            if iter_idx == 0 and first_jacobian is not None and kinematics_current:
+            if iter_idx == 0 and first_jacobian is not None:
                 position, angular = first_jacobian
             else:
                 position, angular = self._jacobian(data, joints, kinematics_current)
-            jacobian = -np.vstack((position, angular)) * scale[:, None]
+            jacobian[:3] = (-inv_pos) * position
+            jacobian[3:] = (-inv_rot) * angular
             gradient = jacobian.T @ error
             if ws2 > 0:
                 gradient = gradient + ws2 * (joints - start)
@@ -456,14 +459,16 @@ class ToolPoseActions:
             v_up = np.array([0.0, 0.0, 1.0]) if frame is None else (frame @ np.array([0.0, 0.0, 1.0]))
             p_tip = pos + np.einsum("nij,j->ni", mats, self._fingertip_offset_in_tool)
             z_tip = p_tip @ v_up
-            closed_idx = np.where((g_open < 0.25) & (z_tip < self.grasp_close_z_ceiling))[0]
-            if len(closed_idx):
+            closed_idx = np.where((g_open < 0.48) & (z_tip < self.grasp_close_z_ceiling))[0]
+            if len(closed_idx) and float(np.min(g_open[int(closed_idx[0]):])) < 0.32:
                 c0 = int(closed_idx[0])
                 end = min(len(arr), c0 + dwell + 1)
-                z_trough = float(np.min(z_tip[max(0, c0 - 2):end]))
+                z_trough = float(np.min(z_tip[max(0, c0 - max(2, dwell)):end]))
                 dz = np.minimum(0.0, z_trough - z_tip[c0:end])
                 pos = pos.copy()
                 pos[c0:end] += dz[:, None] * v_up[None, :]
+                g_open = g_open.copy()
+                g_open[c0:end] = np.minimum(g_open[c0:end], 0.0)
         out = self._encode_pose_rows(arr, pos, mats, g_open)
         return out.astype(np.asarray(rows).dtype, copy=False)
 
@@ -630,7 +635,7 @@ class ConveyorToolPoseMixin:
     pose_smooth_passes = 1
     joint_smooth_passes = 1
     grasp_close_dwell_s = 0.20
-    grasp_close_z_ceiling = 0.035
+    grasp_close_z_ceiling = 0.022
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)

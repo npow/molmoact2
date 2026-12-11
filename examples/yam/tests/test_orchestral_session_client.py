@@ -236,7 +236,7 @@ class FrameCodecTests(unittest.TestCase):
 # 4. The subprocess bridge, end to end
 # ---------------------------------------------------------------------------
 
-_FAKE_ORCHESTRAL_PACKAGE = 'from dataclasses import dataclass\nfrom types import SimpleNamespace\nimport numpy as np\n\n@dataclass\nclass Timings:\n    accel_exec_us: int = 3250\n\nclass Orchestral:\n    def __init__(self):\n        self.base_url = "https://orchestral.invalid"\n        self._http = SimpleNamespace(close=lambda: None)\n        self.deployments = SimpleNamespace(get=self.get)\n    def get(self, deployment_id):\n        return SimpleNamespace(model_id="mdl_test", io_spec=SPEC, session=Session)\n\nSPEC = SimpleNamespace(cameras={"middle": (8, 8), "left": (8, 8), "right": (8, 8)},\n                       state_dim=14, action_shape=(30, 14), control_hz=30, modalities={})\nclass Session:\n    def __init__(self, grant=None, *, instruction="", encoder="h264"):\n        self.session_id = "ses_test"\n        self.calls = []\n        self.closed = False\n        self.encoder = encoder\n    def predict(self, *, inputs, instruction=None, episode_start=False, noise_seed=None):\n        self.calls.append((inputs, instruction, episode_start, noise_seed))\n        actions = np.zeros((30, 14), dtype=np.float32)\n        actions[0, 0] = inputs["middle"][0, 0, 0]\n        return SimpleNamespace(actions=actions, timings=Timings(), trace_id="trace_test")\n    def close(self):\n        self.closed = True\n\nclass ConnectGrant:\n    @staticmethod\n    def from_token(token):\n        return SimpleNamespace(io_spec=SPEC, deployment_id="dep_direct")\n'
+_FAKE_ORCHESTRAL_PACKAGE = 'from dataclasses import dataclass\nfrom types import SimpleNamespace\nimport numpy as np\n\n@dataclass\nclass Timings:\n    accel_exec_us: int = 3250\n\nclass Deployment:\n    def __init__(self, data, client):\n        self.name = data["name"]\n        self.model_id = "mdl_test"\n        self.io_spec = SPEC\n        self.session = Session\n\nclass Orchestral:\n    def __init__(self):\n        self.base_url = "https://orchestral.invalid"\n        self._http = SimpleNamespace(close=lambda: None)\n        self.deployments = SimpleNamespace(get=self.get)\n    def get(self, deployment_id):\n        return SimpleNamespace(model_id="mdl_test", io_spec=SPEC, session=Session)\n\nSPEC = SimpleNamespace(cameras={"middle": (8, 8), "left": (8, 8), "right": (8, 8)},\n                       state_dim=14, action_shape=(30, 14), control_hz=30, modalities={})\nclass Session:\n    def __init__(self, grant=None, *, instruction="", encoder="h264", **_kwargs):\n        self.session_id = "ses_test"\n        self.grant = grant if grant is not None else SimpleNamespace(io_spec=SPEC, deployment_id="dep_test", model_id="mdl_test")\n        self.calls = []\n        self.closed = False\n        self.encoder = encoder\n    def predict(self, *, inputs, instruction=None, episode_start=False, noise_seed=None):\n        self.calls.append((inputs, instruction, episode_start, noise_seed))\n        actions = np.zeros((30, 14), dtype=np.float32)\n        actions[0, 0] = inputs["middle"][0, 0, 0]\n        return SimpleNamespace(actions=actions, timings=Timings(), trace_id="trace_test")\n    def close(self):\n        self.closed = True\n\nclass ConnectGrant:\n    @staticmethod\n    def from_token(token):\n        return SimpleNamespace(io_spec=SPEC, deployment_id="dep_direct", model_id="mdl_test")\n'
 
 @unittest.skipUnless(_HAVE_CLIENT, _CLIENT_SKIP)
 class OrchestralSessionTransportTests(unittest.TestCase):
@@ -1179,26 +1179,41 @@ class PublishedSDKTests(unittest.TestCase):
     def test_real_sdk_encodes_predicts_and_closes_without_network(self):
         try:
             from orchestral import ConnectGrant, IOSpec
+            from orchestral.client import sdk_deployment
             from orchestral.core.wire import pack_step_response
         except ImportError:
             self.skipTest("orchestral-client is not installed")
+        sdk_deployment._bind_session_runtime()
         spec = IOSpec(cameras={"middle": (32, 32), "left": (32, 32), "right": (32, 32)},
                       state_dim=7, action_shape=(15, 7))
         grant = ConnectGrant(deployment_id="dep_test", org_id="org_test", model_id="mdl_test",
             endpoint_host="127.0.0.1", http_port=8000, quic_port=8001,
-            io_spec=spec, expires_at=time.time()+3600)
+            io_spec=spec, expires_at=time.time()+3600, profile="eager")
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)/"grant"
             path.write_text(grant.to_token())
             path.chmod(0o600)
             for encoder in OBSERVATION_ENCODINGS:
                 with self.subTest(encoder=encoder):
-                    transport = unittest.mock.Mock()
+                    transport = unittest.mock.Mock(spec=[
+                        "supports_stateful_h264",
+                        "supports_connection_grant_cache",
+                        "wire_encoding",
+                        "configuration",
+                        "liveness",
+                        "select_codec",
+                        "request",
+                        "close",
+                    ])
                     transport.supports_stateful_h264 = True
                     transport.supports_connection_grant_cache = True
+                    transport.wire_encoding = "msgpack"
+                    transport.configuration = {}
+                    transport.liveness.return_value = None
+                    transport.select_codec.side_effect = lambda prefs: prefs[0] if prefs else None
                     transport.request.return_value = pack_step_response(
                         np.ones((15, 7), dtype=np.float32), decode_us=1, queue_us=2, accel_exec_us=3250)
-                    with unittest.mock.patch("orchestral.client.sdk.create_transport", return_value=transport), \
+                    with unittest.mock.patch("orchestral.client.session_transport.create_transport", return_value=transport), \
                          unittest.mock.patch.dict(os.environ, ORC_EXPORT_OTLP="0"):
                         host = OrchestralDirectHost(grant=str(path), observation_encoding=encoder)
                         try:

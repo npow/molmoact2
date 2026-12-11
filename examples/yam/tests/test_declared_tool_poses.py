@@ -615,3 +615,195 @@ def test_flux_ee50_declared_poses_resolves_fingertip_offset_and_holds_belt_troug
     np.testing.assert_allclose(tip_z[8:15], tip_z[8], atol=2e-3)
     assert float(np.max(fk_pos[8:15, 2])) < float(raw_pos[9, 2]) - 0.045
 
+
+def test_holesaw_sim_env_has_clean_sdk_boundary_and_connects_via_build_env(monkeypatch, tmp_path):
+    import ast
+    from types import SimpleNamespace
+    import holesaw_sim_eval as hse
+    import holesaw_sim_env
+    from launch_yaml_eval_molmoact import _build_env
+
+    SimHost = hse._import_sim_host()
+    source_tree = ast.parse(Path(holesaw_sim_env.__file__).read_text(encoding="utf-8"))
+    imported_roots = {
+        (node.module.split(".")[0] if isinstance(node, ast.ImportFrom) and node.module else alias.name.split(".")[0])
+        for node in ast.walk(source_tree)
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+        for alias in (node.names if isinstance(node, ast.Import) else [SimpleNamespace(name="")])
+    }
+    assert imported_roots.isdisjoint({"orchestral", "managed_rollout", "rollout_loop", "declared_tool_poses", "chunk_fusion"})
+
+    sim_env = holesaw_sim_env.HolesawSimEnv(max_seconds=2.0, cameras=("top", "left"))
+    first_obs = sim_env.reset(seed=0)
+    sock_path = tmp_path / "robot.sock"
+    sim_host = SimHost(
+        sim_env,
+        first_observation=first_obs,
+        control_hz=sim_env.control_hz,
+        action_dim=sim_env.action_dim,
+        hold_action=lambda last: sim_env.realtime_hold_action(last, sim_env.action_dim),
+        max_ticks=8,
+        socket_path=str(sock_path),
+    )
+    sim_host.start()
+    captured_roles = []
+    monkeypatch.setenv("ORCHESTRAL_REALTIME_ROBOT_SOCKET", str(sock_path))
+    env, *_ = _build_env(
+        SimpleNamespace(
+            config_path=CONFIGS / "pi05_holesaw_conveyor_left.yaml",
+            right_config_path=CONFIGS / "yam_deployment_right.yaml",
+            control_hz=30,
+            max_steps=None,
+        ),
+        camera_frame_callback=lambda role, frame, ts: captured_roles.append((role, frame.shape)),
+    )
+    try:
+        # Connect-time `info` leaves the simulator clock paused for warmup.
+        assert sim_host.clock_start is None
+        assert env.initial_joint_positions().shape == (14,)
+        env.align_tick()
+        assert sim_host.clock_start is not None
+        obs = env.get_obs()
+        assert obs["joint_positions"].shape == (14,)
+        assert obs["front_camera_rgb"].shape == (480, 640, 3)
+        assert obs["left_camera_rgb"].shape == (480, 640, 3)
+        assert ("top", (480, 640, 3)) in captured_roles
+        env.step_command_only(obs["joint_positions"])
+    finally:
+        env.close()
+        metrics = sim_host.stop()
+        sim_env.close()
+    assert metrics["actions_received"] >= 1
+
+
+def test_holesaw_sim_eval_realtime_mode_uses_orchestral_sim_host_and_delay_model(monkeypatch):
+    from types import SimpleNamespace
+    import holesaw_sim_eval as hse
+    import managed_rollout
+    import orchestral_session_bridge as osb
+
+    hse._import_sim_host()
+    ee50_poses = managed_rollout.holesaw_declared_poses(
+        FLUX_EE50, dict(state_dim=7, action_dim=10, action_horizon=32)
+    )
+    home_wire = ee50_poses.committed(np.tile(hse.POLICY_HOME_Q7, (32, 1)))
+
+    class _FakeFluxHost:
+        def __init__(self, **kwargs):
+            self.session = SimpleNamespace(
+                grant=SimpleNamespace(io_spec=SimpleNamespace(cameras={"images.middle": (224, 224)})),
+                predict=lambda **pkw: SimpleNamespace(actions=home_wire.copy()),
+                new_episode=lambda: None,
+            )
+
+        def open(self):
+            return dict(state_dim=7, action_dim=10, action_horizon=32, camera_mapping={"top": "images.middle"})
+
+        def supports_committed_actions(self):
+            return False
+
+        def begin_episode(self):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(osb, "OrchestralDirectHost", _FakeFluxHost)
+    res = hse.run_policy_simulation(
+        grant=CONFIGS / "flux3_ee50_semantics.json",
+        semantics_path=CONFIGS / "flux3_ee50_semantics.json",
+        max_seconds=2.5,
+        clock_mode="realtime",
+        predict_delay="base=280ms,std=10ms,cap=320ms",
+    )
+    rt = res["realtime"]
+    assert rt is not None and rt["clock_started"] is True
+    assert rt["realtime_factor"] > 0.90
+    assert rt["overwritten_actions"] <= 5
+    assert res["lead_steps"] == 15
+    assert res["chunks_requested"] >= 3
+
+
+def test_semantics_presets_and_realtime_rtc_sim_host(monkeypatch):
+    from types import SimpleNamespace
+    import holesaw_sim_eval as hse
+    import managed_rollout
+    import orchestral_session_bridge as osb
+    from orchestral.core.io_semantics import check as check_io_semantics, read as read_io_semantics
+    from policy_resolver import extract_semantics_contract, list_semantics_presets
+
+    presets = list_semantics_presets()
+    assert {
+        "yam_single_joints_15hz",
+        "yam_single_joints_30hz",
+        "yam_dexmal_legacy_pi",
+        "yam_dw05",
+        "yam_gr00t",
+        "yam_parked_right_14d_30hz",
+        "yam_rho",
+        "flux3_ee50",
+        "verne_holesaw",
+    }.issubset(presets)
+    for name, sem in presets.items():
+        state_dim = sum(int(s["width"]) for s in sem["state"])
+        action_dim = sum(int(s["width"]) for s in sem["action"])
+        if name == "verne_holesaw":
+            assert read_io_semantics(sem, state_dim=state_dim, action_shape=(16, action_dim)) is not None
+        else:
+            check_io_semantics(sem, state_dim=state_dim, action_shape=(16, action_dim))
+
+    rho_poses = managed_rollout.holesaw_declared_poses(
+        presets["yam_rho"], dict(state_dim=8, action_dim=8, action_horizon=32)
+    )
+    assert rho_poses.camera_fit == "pad"
+    assert extract_semantics_contract(presets["yam_dw05"], family="dw05")["gripper_target_kind"] == "stalled_aperture"
+    assert extract_semantics_contract(presets["yam_dexmal_legacy_pi"], family="dexmal")["joint1_offset"] == pytest.approx(np.pi)
+    assert extract_semantics_contract(presets["yam_gr00t"], family="gr00t")["committed_gripper_range"] == (0.0, 0.95)
+
+    hse._import_sim_host()
+    home_wire = rho_poses.committed(np.tile(hse.POLICY_HOME_Q7, (32, 1)))
+    seen_prefixes = []
+
+    class _FakeRtcRhoHost:
+        def __init__(self, **kwargs):
+            def _predict(**pkw):
+                out = home_wire.copy()
+                prefix = pkw.get("committed_actions")
+                if prefix is not None:
+                    seen_prefixes.append(prefix.shape)
+                    out[: len(prefix)] = prefix
+                return SimpleNamespace(actions=out)
+
+            self.session = SimpleNamespace(
+                grant=SimpleNamespace(io_spec=SimpleNamespace(cameras={"observation.image.0": (256, 256)})),
+                predict=_predict,
+                new_episode=lambda: None,
+            )
+
+        def open(self):
+            return dict(state_dim=8, action_dim=8, action_horizon=32, camera_mapping={"top": "observation.image.0"})
+
+        def supports_committed_actions(self):
+            return True
+
+        def begin_episode(self):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(osb, "OrchestralDirectHost", _FakeRtcRhoHost)
+    res = hse.run_policy_simulation(
+        grant=CONFIGS / "semantics" / "yam_rho.json",
+        semantics_path=CONFIGS / "semantics" / "yam_rho.json",
+        max_seconds=2.0,
+        clock_mode="realtime",
+        predict_delay="base=120ms,std=5ms,cap=140ms",
+    )
+    assert res["committed_actions"] is True
+    assert res["lead_steps"] == 18
+    assert len(seen_prefixes) >= 1
+    assert res["realtime"]["clock_started"] is True
+    assert res["realtime"]["overwritten_actions"] <= 1
+
+

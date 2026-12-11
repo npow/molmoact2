@@ -237,7 +237,7 @@ class DeclaredToolPoses:
                  robot_gripper=(1.0, 0.0),
                  gripper_tolerance=0.0):
         if not isinstance(semantics, dict):
-            raise ValueError("this deployment declares no semantics; tool poses cannot be converted without them")
+            raise ValueError("this deployment declares no semantics; tool poses cannot be converted without them")  # noqa: TRY004
         self.state_segments = self._segments(semantics, "state", state_dim)
         self.action_segments = self._segments(semantics, "action", action_shape[1])
         groups = {s.get("group", "single") for s in (*self.state_segments, *self.action_segments)
@@ -258,8 +258,17 @@ class DeclaredToolPoses:
                 if segment["kind"] == "tool_rotation" and ROTATION_WIDTHS.get(segment.get("encoding")) != segment["width"]:
                     raise ValueError(f"segment {segment['name']!r} has encoding {segment.get('encoding')!r}, "
                                      f"which is not {segment['width']} values wide")
-                if segment["kind"] == "gripper" and segment.get("open_value") == segment.get("closed_value"):
-                    raise ValueError(f"gripper segment {segment['name']!r} needs distinct open and closed values")
+                if segment["kind"] == "gripper":
+                    if segment.get("open_value") == segment.get("closed_value"):
+                        raise ValueError(f"gripper segment {segment['name']!r} needs distinct open and closed values")
+                    tk = segment.get("target_kind", "command")
+                    if tk not in ("command", "stalled_aperture"):
+                        raise ValueError(f"gripper segment {segment['name']!r} has unknown target_kind {tk!r}")
+                    cr = segment.get("committed_range")
+                    if cr is not None and (
+                        not isinstance(cr, (list, tuple)) or len(cr) != 2 or float(cr[0]) >= float(cr[1])
+                    ):
+                        raise ValueError(f"gripper segment {segment['name']!r} has invalid committed_range {cr!r}")
             tools |= {s["tool"] for s in driven if s["kind"] != "gripper"}
         if len(tools) != 1 or next(iter(tools)) not in semantics.get("tools", {}):
             raise ValueError(f"state and actions must be poses of one declared tool frame; they name {sorted(tools)}")
@@ -286,6 +295,12 @@ class DeclaredToolPoses:
         d0 = self.kinematics._mj.MjData(self.kinematics.model)
         _, home_rot = self.kinematics._pose(d0, np.zeros(len(joint_names)))
         self._forward_z_sign = -1.0 if float(home_rot[0, 2]) < 0.0 else 1.0
+        camera_fit = semantics.get("camera_fit", "stretch")
+        if camera_fit not in ("stretch", "pad"):
+            raise ValueError(f"camera_fit must be 'stretch' or 'pad', got {camera_fit!r}")
+        self.camera_fit = str(camera_fit)
+        action_grip = next((s for s in self.action_segments if self._driven(s) and s["kind"] == "gripper"), None)
+        self.gripper_target_kind = str(action_grip.get("target_kind", "command")) if action_grip else "command"
         self.episode_time = semantics.get("episode_time") is True
         self.frame_stream = semantics.get("frame_stream") is True
         self.robot_gripper = tuple(float(v) for v in robot_gripper)
@@ -320,7 +335,7 @@ class DeclaredToolPoses:
         robot_open, robot_closed = self.robot_gripper
         return robot_closed + openness * (robot_open - robot_closed)
 
-    def _rows(self, segments, positions, rotations, apertures):
+    def _rows(self, segments, positions, rotations, apertures, *, clamp_committed=False):
         """Rows of ``segments`` from tool positions, rotations and robot gripper apertures."""
         columns = []
         for segment in segments:
@@ -334,7 +349,11 @@ class DeclaredToolPoses:
             elif segment["kind"] == "tool_rotation":
                 columns.append(encode_rotations(rotations, segment["encoding"]))
             else:
-                columns.append(self._to_model_gripper(apertures, segment).reshape(-1, 1))
+                grip_col = self._to_model_gripper(apertures, segment)
+                cr = segment.get("committed_range")
+                if clamp_committed and cr is not None:
+                    grip_col = np.clip(grip_col, float(cr[0]), float(cr[1]))
+                columns.append(grip_col.reshape(-1, 1))
         return np.concatenate(columns, axis=1).astype(np.float32)
 
     def _poses(self, joint_states):
@@ -387,4 +406,4 @@ class DeclaredToolPoses:
         """Queued joint commands ``(k, 7)`` as the model's own rows: their tool poses and grippers."""
         joint_targets = np.asarray(joint_targets, dtype=np.float64)
         positions, rotations = self._poses(joint_targets)
-        return self._rows(self.action_segments, positions, rotations, joint_targets[:, 6])
+        return self._rows(self.action_segments, positions, rotations, joint_targets[:, 6], clamp_committed=True)

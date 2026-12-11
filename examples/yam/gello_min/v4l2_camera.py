@@ -72,6 +72,7 @@ class V4L2Camera:
         self._frame_callback_error_reported = False
         self._latest_rgb: Optional[np.ndarray] = None
         self._latest_depth: Optional[np.ndarray] = None
+        self._zero_depth: Optional[np.ndarray] = None
         self._latest_frame_timestamp: Optional[float] = None
         self._latest_frame_monotonic: Optional[float] = None
         self._last_capture_error: Optional[BaseException] = None
@@ -96,13 +97,18 @@ class V4L2Camera:
                     raise RuntimeError(f"No frame from V4L2 camera {self.device}")
 
                 rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                depth_shape = (*rgb.shape[:2], 1)
+                if self._zero_depth is None or self._zero_depth.shape != depth_shape:
+                    zero = np.zeros(depth_shape, dtype=np.uint16)
+                    zero.flags.writeable = False
+                    self._zero_depth = zero
                 captured_at = time.monotonic()
                 with self._frame_lock:
                     # ``cvtColor`` returns a fresh array, so consumers can
                     # safely retain the previous frame while this reference is
                     # atomically replaced on the next capture.
                     self._latest_rgb = rgb
-                    self._latest_depth = np.zeros((*rgb.shape[:2], 1), dtype=np.uint16)
+                    self._latest_depth = self._zero_depth
                     self._latest_frame_timestamp = time.time()
                     self._latest_frame_monotonic = captured_at
                     self._last_capture_error = None
@@ -170,7 +176,7 @@ class V4L2Camera:
             rgb = self._latest_rgb
             depth = self._latest_depth
             timestamp = self._latest_frame_timestamp
-            monotonic = self._latest_frame_monotonic
+            monotonic = getattr(self, "_latest_frame_monotonic", None)
             last_error = self._last_capture_error
 
         if rgb is None or depth is None or timestamp is None:

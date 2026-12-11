@@ -4,6 +4,7 @@ from contextlib import ExitStack, nullcontext
 from datetime import datetime
 import json
 import math
+import os
 import runpy
 import sys
 import threading
@@ -17,6 +18,34 @@ import numpy as np
 from chunk_fusion import MODES as CHUNK_FUSION_MODES
 from committed_range import gr00t_conditioning_prefix
 from gripper_aperture import clip_predicted_aperture
+from policy_resolver import (
+    CHUNK_FUSION_DEFAULTS,
+    COMMITTED_ACTIONS_DEFAULT_OFF,
+    CONTROL_HZ_30_FAMILIES,
+    DEXMAL_LEGACY_PI_MARKERS,
+    HOLD_GRIPPER_ROWS,
+    ISAAC_BIMANUAL_CONTROL_HZ,
+    ISAAC_BIMANUAL_PLAN_ROWS,
+    ISAAC_PARKED_RIGHT_ARM,
+    LETTERBOX_CAMERA_FAMILIES,
+    PARKED_RIGHT_ARM_FAMILIES,
+    PRAXIS_COLD_START_ROWS,
+    PRAXIS_HOLESAW_BIMANUAL_CHECKPOINT,
+    PRAXIS_HOLESAW_RECIPE_BIMANUAL_REPO,
+    PRAXIS_HOLESAW_SINGLE_ARM_REPO,
+    PRAXIS_MAX_OBSERVED_ROWS,
+    TOOL_POSE_FAMILIES,
+    YAM_JOINTS,
+    build_yam_kinematics_and_conditioner,
+    conveyor_plan_rows,
+    default_chunk_fusion,
+    dexmal_legacy_pi_joint1,
+    extract_semantics_contract,
+    praxis_holesaw_bimanual,
+    praxis_holesaw_recipe_bimanual,
+    praxis_holesaw_single_arm,
+    resolve_rollout_schedule,
+)
 from rollout_compare import record_settings
 import run_recording
 from orchestral import Orchestral
@@ -25,100 +54,19 @@ from orchestral.core.tailnet import ManagedTailnetNode, TailscaleCli
 DEFAULT_DEPLOYMENT = "steady-ape-3roj"
 LEFT_CONFIG = "examples/yam/configs/pi05_holesaw_conveyor_left.yaml"
 RIGHT_CONFIG = "examples/yam/configs/yam_deployment_right.yaml"
-# Isaac 0.5 YAM checkpoints keep the release's bimanual layout: left arm in channels 0-6,
-# right arm in 7-13. The Holesaw fine-tune saw the parked right arm as this constant
-# (joints 0, gripper open), so the rollout sends exactly it and uses only the left columns.
-ISAAC_PARKED_RIGHT_ARM = np.array([0, 0, 0, 0, 0, 0, 1], dtype=np.float32)
-ISAAC_BIMANUAL_CONTROL_HZ = 30  # the release checkpoint's rate; one action per 30 Hz step
-ISAAC_BIMANUAL_PLAN_ROWS = 20   # replan every 0.67 s instead of running the full 2 s chunk
-# Committed actions (RTC) are on for every family except these. TEMPORARY EXCEPTION: their Orchestral
-# plugins do not support committed actions yet, so they default to off and opt in with
-# --committed-actions. Remove a family from this set when its plugin supports them.
-COMMITTED_ACTIONS_DEFAULT_OFF = frozenset({"rho", "dreamzero"})
 # Families fine-tuned on the Holesaw task. None has a noise-seed path.
 HOLESAW_INSTRUCTION = "Pick up the hole saws from the moving conveyor belt and place them in the red case"
+DEXMAL_LEGACY_INSTRUCTION = "Pick three hole saws from the moving conveyor belt and place them in the red case."
 # A declared deployment runs the rig's Holesaw task too.
 HOLESAW_FINE_TUNED_FAMILIES = frozenset({"rho", "dreamzero", "fastwam", "dw05", "aw0", "declared"})
-# Checkpoints trained at 30 Hz; every other family defaults to 15 Hz.
-CONTROL_HZ_30_FAMILIES = frozenset({"flux3-action", "longwam", "rho", "aw0"})
-# AW-0 keeps the RoboTwin two-arm layout: our arm is in dims 0..6 and the other arm is the constant
-# the checkpoint was trained with. Only the left seven action columns ever reach the robot.
-PARKED_RIGHT_ARM_FAMILIES = frozenset({"isaac05", "aw0"})
-# Policy-class conveyor horizon law: instead of per-model magic numbers, cap open-loop execution by physical
-# belt time (~0.80 s = 12 rows at 15 Hz, ~0.67 s = 20 rows at 30 Hz, and ~0.80 s = 24 rows for unconditioned
-# 30 Hz tool-pose policies so P >= 2*L + 6 gives a ~0.50 s replan interval after 5 stale + 9 lead ticks without
-# phase-inverted 133 ms replanning or chopping belt jaw closures at row 13).
-TOOL_POSE_FAMILIES = frozenset({"praxis1", "verne", "rho"})
-# Checkpoints trained on full-FoV 4:3 frames letterboxed (resize_with_padding) to square rather than stretched.
-LETTERBOX_CAMERA_FAMILIES = frozenset({"rho"})
-
-
-def conveyor_plan_rows(family, control_hz, horizon, *, praxis_cold_start=False, bimanual_isaac=False):
-    if family == "verne":
-        return min(4, horizon)
-    if family == "gr00t":
-        return min(6, horizon)
-    if praxis_cold_start:
-        return min(PRAXIS_COLD_START_ROWS, horizon)
-    if bimanual_isaac and family == "isaac05":
-        return min(ISAAC_BIMANUAL_PLAN_ROWS, horizon)
-    if family == "praxis1":
-        return horizon
-    if family in TOOL_POSE_FAMILIES and control_hz >= 25:
-        return min(max(6, round(0.80 * control_hz)), horizon)
-    window_s = 0.67 if control_hz >= 25 else 0.80
-    return min(max(4, round(window_s * control_hz)), horizon)
-
 
 DEFAULT_PLAN_ROWS = {
-    "verne": 4, "gr00t": 6, "dw05": 12, "molmoact2": 12, "fastwam": 12, "dreamzero": 12, "dexmal": 12,
+    "verne": 4, "gr00t": 8, "molmoact2": 8, "dw05": 12, "fastwam": 12, "dreamzero": 12, "dexmal": 12,
     "rho": 24, "aw0": 20, "longwam": 20, "flux3-action": 20,
 }
-# How successive chunks are joined when --chunk-fusion is not given. `splice` waits for the queued rows to run out, so a chunk
-# that arrives after ~72 ms sat ~212 ms before use (observation-to-command 288 ms for DW05 on the robot); `crossfade` takes it
-# on arrival (140 ms). Committed actions need splice, so they always use it.
-CHUNK_FUSION_DEFAULTS = {"dw05": "crossfade", "rho": "crossfade"}
-# A fused mode lets the newest chunk replace the queued gripper plan at once, and on the robot that released the gripper early
-# (each chunk's gripper transition time jitters, so the first chunk that lands early fires it). Holding 4 slots at 15 Hz (dw05)
-# and 6 slots at 30 Hz (rho, 200 ms) against opening prevents jittered early release / mid-pinch abort while letting jaw closure
-# take effect immediately on arrival.
-HOLD_GRIPPER_ROWS = {"dw05": 4, "rho": 6}
-PRAXIS_MAX_OBSERVED_ROWS = 19
-PRAXIS_COLD_START_ROWS = 21
-
-
-def default_chunk_fusion(family, committed):
-    return "splice" if committed else CHUNK_FUSION_DEFAULTS.get(family, "splice")
 NOISE_SEED_FAMILIES = frozenset({"pi05", "flux3-action", "longwam", "praxis1"})
-# The rig's arm swap belongs to this checkpoint, not to every bimanual Praxis model.
-PRAXIS_HOLESAW_BIMANUAL_CHECKPOINT = (
-    "file:///cache/private-checkpoints/praxis1-yam-holesaw-15hz-full-step001155"
-)
-# Bimanual Holesaw fine-tune from orchestral/models/praxis1/finetune.py: working arm in the left slot (0..12) in its
-# own base frame at grasp_site, unswapped cameras, and the dataset's base-frame parked right arm constant in 13..25.
-PRAXIS_HOLESAW_RECIPE_BIMANUAL_REPO = "hf://orchestrallabs/praxis1-yam-holesaw-conveyor-lora"
-# The single-arm Holesaw checkpoint: the working arm's pose at grasp_site in its own base frame.
-PRAXIS_HOLESAW_SINGLE_ARM_REPO = "hf://orchestrallabs/praxis-1-holesaw-single-arm"
-
-
-def praxis_holesaw_bimanual(checkpoint_uri):
-    return (checkpoint_uri or "") == PRAXIS_HOLESAW_BIMANUAL_CHECKPOINT
-
-
-def praxis_holesaw_recipe_bimanual(checkpoint_uri):
-    return (checkpoint_uri or "").split("@", 1)[0] == PRAXIS_HOLESAW_RECIPE_BIMANUAL_REPO
-
-
-def praxis_holesaw_single_arm(checkpoint_uri):
-    return (checkpoint_uri or "").split("@", 1)[0] == PRAXIS_HOLESAW_SINGLE_ARM_REPO
-
-
 FLUX_EE50_SEMANTICS_FILE = Path(__file__).with_name("configs") / "flux3_ee50_semantics.json"
 VERNE_30HZ_SEMANTICS_FILE = Path(__file__).with_name("configs") / "verne_holesaw_semantics.json"
-DEXMAL_LEGACY_PI_MARKERS = (
-    "orchestrallabs/dexmal-dw05-yam-holesaw-two-camera",
-    "dm05-holesaw-step002000",
-)
 
 
 def _ee50_checkpoint(deployment):
@@ -129,12 +77,6 @@ def _ee50_checkpoint(deployment):
 def _verne_30hz_checkpoint(deployment):
     ref = ((getattr(deployment, "checkpoint_uri", "") or "") + " " + (getattr(deployment, "model_id", "") or "")).lower()
     return "verne" in ref and "30hz" in ref
-
-
-def dexmal_legacy_pi_joint1(checkpoint_uri, model_id=""):
-    """True for Nov-21 Holesaw v1 Dexmal checkpoints trained before the left YAM waist was re-homed by -pi."""
-    ref = ((checkpoint_uri or "") + " " + (model_id or "")).lower()
-    return any(marker in ref for marker in DEXMAL_LEGACY_PI_MARKERS)
 
 original_init = ManagedTailnetNode.__init__
 original_run = TailscaleCli.run
@@ -171,9 +113,8 @@ def policy_family(model_id):
 
 
 #: The family of a deployment whose own declaration (Orchestral io_spec.semantics) says its values are tool
-#: poses; it needs no entry in the family tables. The YAM arm's joints, as the declared kinematics name them.
+#: poses; it needs no entry in the family tables.
 DECLARED_FAMILY = "declared"
-YAM_JOINTS = [f"joint{i}" for i in range(1, 7)]
 #: Cell-level joint and forward-sector bounds for the left YAM arm on the bimanual Holesaw conveyor rig:
 #: keeps both the wrist/gripper (+joint1) and 24.4 cm rear elbow boom (-joint1) >= 13 cm clear of the
 #: overhead camera mast at (x ~ 0.00, y ~ +0.22) and prevents crossing behind the x = 0 shoulder singularity.
@@ -215,6 +156,7 @@ def holesaw_declared_poses(semantics, identity):
         grasp_close_dwell_s=ConveyorToolPoseMixin.grasp_close_dwell_s,
         joint_bounds=HOLESAW_LEFT_JOINT_BOUNDS,
         workspace_bounds=HOLESAW_LEFT_WORKSPACE_BOUNDS,
+        gripper_tolerance=0.35,
     )
 
 
@@ -320,26 +262,11 @@ def require_committed_actions(host, family):
 
 
 def committed_enabled(family, args):
-    """Committed actions are on unless the family is a temporary exception and the user did not opt in.
-
-    A declared deployment always uses them (set once the session is open)."""
-    if family == DECLARED_FAMILY:
-        return bool(getattr(args, "committed_actions", False))
+    """Committed actions (RTC) are on by default for every family unless --no-committed-actions is passed."""
     if getattr(args, "no_committed_actions", False):
         return False
-    # Praxis-1's worker does not condition session.step(obs) on committed_actions; it applies post-hoc
-    # rtc.rebase_into_prefix + grip_crossfade, which overwrites rows 0..8 where Holesaw Praxis checkpoints
-    # place their 0.90-1.00 red-case release pulse (crushing drop aperture to 0.14-0.28). Default off for them.
-    if (
-        (
-            getattr(args, "praxis_holesaw_single_arm", False)
-            or getattr(args, "praxis_holesaw_recipe_bimanual", False)
-            or getattr(args, "dexmal_holesaw", False)
-            or getattr(args, "dw05_holesaw", False)
-        )
-        and not getattr(args, "committed_actions", False)
-    ):
-        return False
+    if family == DECLARED_FAMILY:
+        return bool(getattr(args, "committed_actions", True))
     return family not in COMMITTED_ACTIONS_DEFAULT_OFF or bool(getattr(args, "committed_actions", False))
 
 
@@ -426,107 +353,60 @@ def rollout_joint_policy(host, identity, args):
         state_width, action_width = identity["state_dim"], checked_shape[1]
     if identity["state_dim"] != state_width or checked_shape[1] != action_width or checked_shape[0] <= 0:
         raise SystemExit(f"Unexpected {family} contract for YAM: {checked_shape}")
-    if args.control_hz is None and declared is not None:
-        args.control_hz = declared.control_rate_hz
-    if args.control_hz is None:
-        args.control_hz = (ISAAC_BIMANUAL_CONTROL_HZ if bimanual_layout and family == "isaac05"
-                           else 30 if family in CONTROL_HZ_30_FAMILIES else 15)
     praxis_holesaw_ft = bool(
         getattr(args, "praxis_holesaw_single_arm", False) or getattr(args, "praxis_holesaw_recipe_bimanual", False)
     )
+    semantics = getattr(args, "semantics_doc", None)
     committed = committed_enabled(family, args)
-    if getattr(args, "fusion_rows", None) is None:
-        args.fusion_rows = (
-            6 if (family == DECLARED_FAMILY and not committed)
-            else 5 if (praxis_holesaw_ft and not committed)
-            else max(3, round(0.20 * args.control_hz)) if not committed
-            else 4
-        )
-    if args.chunk_fusion is None:
-        args.chunk_fusion = (
-            "crossfade"
-            if not committed and (
-                family == DECLARED_FAMILY
-                or praxis_holesaw_ft
-                or getattr(args, "dexmal_holesaw", False)
-                or getattr(args, "dw05_holesaw", False)
-                or family in CHUNK_FUSION_DEFAULTS
-                or getattr(args, "no_committed_actions", False)
-            )
-            else default_chunk_fusion(family, committed)
-        )
-    plan_rows = getattr(args, "plan_rows", None) or (
-        (
-            checked_shape[0]
-            if args.chunk_fusion == "splice"
-            else min(checked_shape[0], max(6, round(0.93 * args.control_hz)))
-        )
-        if declared is not None
-        else conveyor_plan_rows(
-            family,
-            args.control_hz,
-            checked_shape[0],
-            praxis_cold_start=praxis_holesaw_ft,
-            bimanual_isaac=bimanual_layout,
-        )
+    schedule = resolve_rollout_schedule(
+        family,
+        identity,
+        declared=declared,
+        semantics=semantics,
+        control_hz=args.control_hz,
+        committed_actions=committed,
+        no_committed_actions=bool(getattr(args, "no_committed_actions", False)),
+        chunk_fusion=args.chunk_fusion,
+        fusion_rows=getattr(args, "fusion_rows", None),
+        plan_rows=getattr(args, "plan_rows", None),
+        prefetch_lead_steps=args.prefetch_lead_steps,
+        praxis_holesaw_ft=praxis_holesaw_ft,
     )
+    args.control_hz = schedule.control_hz
+    args.chunk_fusion = schedule.chunk_fusion
+    args.fusion_rows = schedule.fusion_rows
+    committed = schedule.committed_actions
+    plan_rows = schedule.plan_rows
     if plan_rows > checked_shape[0]:
         raise SystemExit(f"--plan-rows must not exceed the chunk length ({checked_shape[0]})")
-    lead_steps = args.prefetch_lead_steps
-    if lead_steps is None:
-        default_lead = {
-            "verne": 1, "gr00t": 2, "flux3-action": 4, "longwam": 6, "rho": 9, "aw0": 7,
-            "dw05": 4 if not committed else 3, "praxis1": 6, "molmoact2": 3, "fastwam": 3,
-            "dreamzero": 4, "dexmal": 3,
-        }.get(family, max(3, round(0.25 * args.control_hz)))
-        if family == "flux3-action" and "history_rows" in identity and committed:
-            # 42x7 8-frame temporal Flux3 joint checkpoints take ~190 ms p50 on 1x B200 (~5.8 ticks at 30 Hz);
-            # lead=7 (233 ms, well inside rtc_max_prefix=16) avoids missing 30 Hz chunk boundaries.
-            default_lead = 7
-        if declared is not None:
-            # Spliced/committed runs queue ~0.6 s of rows; fusing runs (crossfade) blend immediately on arrival
-            # (~180 ms on cfg=1 up to ~370 ms p95 with CFG + 30 Hz IK), so a 0.5 s lead (15 ticks at 30 Hz, with
-            # 28 plan_rows >= 2*L + 2) avoids missing boundaries while adding zero extra latency on fast workers.
-            lead_sec = 0.5 if args.chunk_fusion != "splice" else 0.6
-            default_lead = math.ceil(lead_sec * args.control_hz)
-        lead_steps = min(default_lead, plan_rows - 1)
+    lead_steps = schedule.lead_steps
     if lead_steps >= plan_rows:
         raise SystemExit(f"--prefetch-lead-steps must be below the rollout plan length ({plan_rows})")
     if committed and (args.chunk_fusion != "splice" or lead_steps < 1):
         raise SystemExit("Committed actions are on: use --chunk-fusion splice and at least one prefetch lead step.")
-    temporal_history = None
-    if "history_rows" in identity:
-        from temporal_joint_history import TemporalJointHistory
-
-        temporal_history = TemporalJointHistory(identity["history_rows"])
-    pose_actions = declared
-    if family in TOOL_POSE_FAMILIES:
-        from tool_pose_actions import (
-            HolesawBimanualActions,
-            HolesawRecipeBimanualActions,
-            HolesawRhoActions,
-            HolesawSingleArmActions,
-            HolesawVerneActions,
-        )
-
-        holesaw_single_arm = family == "praxis1" and getattr(args, "praxis_holesaw_single_arm", False)
-        holesaw_recipe_bimanual = family == "praxis1" and getattr(args, "praxis_holesaw_recipe_bimanual", False)
-        holesaw_swapped_bimanual = praxis_bimanual and not holesaw_recipe_bimanual
-        adapter = (HolesawRhoActions if family == "rho"
-                   else HolesawVerneActions if family == "verne"
-                   else HolesawRecipeBimanualActions if holesaw_recipe_bimanual
-                   else HolesawBimanualActions if holesaw_swapped_bimanual
-                   else HolesawSingleArmActions)
-        pose_actions = adapter(
-            model_path=Path(__file__).with_name("configs") / "yam_holesaw_kinematics.urdf",
-            base_body="base",
-            tool_body=("rho_tool" if family == "rho"
-                       else "grasp_site" if (praxis_bimanual or holesaw_single_arm or holesaw_recipe_bimanual)
-                       else "gripper"),
-            joint_names=[f"joint{i}" for i in range(1, 7)],
-            max_joint_step_rad=0.16 if family == "rho" else 0.12,
-            control_hz=args.control_hz,
-        )
+    enable_cond = (
+        family in HOLESAW_FINE_TUNED_FAMILIES
+        or praxis_holesaw_ft
+        or getattr(args, "isaac05_holesaw", False)
+        or getattr(args, "aw0_holesaw", False)
+        or getattr(args, "dexmal_holesaw", False)
+        or getattr(args, "dw05_holesaw", False)
+        or getattr(args, "gr00t_holesaw", False)
+        or getattr(args, "molmoact2_holesaw", False)
+        or getattr(args, "fastwam_holesaw", False)
+        or getattr(args, "longwam_holesaw", False)
+    )
+    pose_actions, joint_conditioner, temporal_history = build_yam_kinematics_and_conditioner(
+        family,
+        identity,
+        control_hz=args.control_hz,
+        declared=declared,
+        checkpoint_uri=getattr(args, "checkpoint_uri", ""),
+        model_id=getattr(args, "model_id", ""),
+        praxis_single_arm=bool(getattr(args, "praxis_holesaw_single_arm", False)),
+        praxis_recipe_bimanual=bool(getattr(args, "praxis_holesaw_recipe_bimanual", False)),
+        enable_joint_conditioner=enable_cond,
+    )
     left = OmegaConf.to_container(OmegaConf.load(LEFT_CONFIG), resolve=True)
     right = OmegaConf.to_container(OmegaConf.load(RIGHT_CONFIG), resolve=True)
     validate_bimanual_model_arm_order(left, right)
@@ -544,8 +424,19 @@ def rollout_joint_policy(host, identity, args):
     bindings = {name: f"{rig_cameras[role]}_rgb" for role, name in camera_mapping.items()}
     for role in rig_cameras.keys() - camera_mapping.keys():
         left["sensors"]["cameras"][rig_cameras[role]]["enabled"] = False
-    input(f"{family} left-arm rollout at {args.control_hz:g} Hz. Instruction: {args.instruction!r}. "
-          "Clear the workspace, then press Enter to start (Ctrl+C stops)... ")
+    in_sim = bool(
+        os.environ.get("ORCHESTRAL_REALTIME_ROBOT_SOCKET")
+        or os.environ.get("ORC_REALTIME_ROBOT_SOCKET")
+    )
+    if in_sim:
+        print(
+            f"[sim] {family} left-arm simulated rollout at {args.control_hz:g} Hz. "
+            f"Instruction: {args.instruction!r}.",
+            flush=True,
+        )
+    else:
+        input(f"{family} left-arm rollout at {args.control_hz:g} Hz. Instruction: {args.instruction!r}. "
+              "Clear the workspace, then press Enter to start (Ctrl+C stops)... ")
     output_path = (
         args.rrd.expanduser().resolve() if args.rrd else
         Path("yam_eval_runs/rerun") / f"{args.deployment}_{datetime.now().astimezone():%Y%m%d_%H%M%S}.rrd"
@@ -586,6 +477,7 @@ def rollout_joint_policy(host, identity, args):
             with TemporaryDirectory(prefix="holesaw-rollout-") as config_dir, ExitStack() as stack:
                 left_config = Path(config_dir) / "left.yaml"
                 OmegaConf.save(OmegaConf.create(left), left_config)
+                trace_ref = [None]
                 env, *_ = _build_env(
                     SimpleNamespace(
                         config_path=left_config, right_config_path=RIGHT_CONFIG,
@@ -595,7 +487,7 @@ def rollout_joint_policy(host, identity, args):
                         run_recording.current().frame(camera, frame, captured_ns=run_recording.ns(timestamp)),
                         rollout["record_camera_frame"](
                             recording, camera_paths, frame_counts, count_lock, recording_start,
-                            camera, frame, timestamp,
+                            camera, frame, timestamp, trace=trace_ref[0],
                         ),
                     ),
                 )
@@ -603,21 +495,41 @@ def rollout_joint_policy(host, identity, args):
                 try:
                     predict_timeout = getattr(args, "predict_timeout", 2.5)
                     max_prediction_failures = getattr(args, "max_prediction_failures", 3)
-                    joint1_offset = float(getattr(args, "joint1_offset", 0.0))
-                    timestamp_observations = (declared.episode_time if declared is not None
-                                              else family in {"verne", "isaac05"})
+                    sem_contract = extract_semantics_contract(
+                        semantics,
+                        declared=declared,
+                        family=family,
+                        checkpoint_uri=getattr(args, "checkpoint_uri", ""),
+                        model_id=getattr(args, "model_id", ""),
+                    )
+                    joint1_offset = float(
+                        getattr(args, "joint1_offset", sem_contract["joint1_offset"])
+                    )
+                    timestamp_observations = bool(sem_contract["episode_time"])
                     state_padding = ISAAC_PARKED_RIGHT_ARM if bimanual_layout else None
-                    image_fit = "pad" if family in LETTERBOX_CAMERA_FAMILIES else "stretch"
+                    image_fit = sem_contract["camera_fit"]
+                    gripper_target_kind = sem_contract["gripper_target_kind"]
+                    committed_gripper_range = sem_contract["committed_gripper_range"]
                     warm_call_ms = None
                     # _build_env runs after the Enter prompt and resets can_left/can_right via netlink.
-                    # Send one live-camera warmup prediction before starting the rollout clock so any
-                    # idle/netlink Tailnet/DERP stall is detected and redialed before tick 0.
+                    # Send one warmup prediction before starting the rollout clock so any idle/netlink
+                    # Tailnet/DERP stall is detected and redialed before tick 0 (and without starting
+                    # SimHost's conveyor clock when connected to a simulator socket).
                     if callable(getattr(env, "get_obs", None)) and callable(getattr(host.session, "predict", None)):
-                        obs = env.get_obs()
-                        frames = rollout["frames_for_policy"](
-                            obs, host.session.grant.io_spec.cameras, bindings, image_fit=image_fit
-                        )
-                        measured = mask.validate_state(obs["joint_positions"], name="policy input state")
+                        from temporal_joint_history import TemporalJointHistory
+
+                        if in_sim and callable(getattr(env, "initial_joint_positions", None)):
+                            frames = {
+                                name: np.zeros((*shape, 3), dtype=np.uint8)
+                                for name, shape in host.session.grant.io_spec.cameras.items()
+                            }
+                            measured = mask.validate_state(env.initial_joint_positions(), name="policy input state")
+                        else:
+                            obs = env.get_obs()
+                            frames = rollout["frames_for_policy"](
+                                obs, host.session.grant.io_spec.cameras, bindings, image_fit=image_fit
+                            )
+                            measured = mask.validate_state(obs["joint_positions"], name="policy input state")
                         history_inputs = None
                         warm_cameras = frames
                         if temporal_history is not None:
@@ -635,6 +547,8 @@ def rollout_joint_policy(host, identity, args):
                                     max_plan_rows=plan_rows, history_inputs=history_inputs,
                                     state_padding=state_padding, noise_seed=args.noise_seed,
                                     predict_timeout=warmup_timeout, joint1_offset=joint1_offset,
+                                    joint_conditioner=joint_conditioner,
+                                    committed_gripper_range=committed_gripper_range,
                                 )
                                 warm_call_ms = warm_elapsed * 1000.0
                                 print(f"[{family.lower()}] Post-CAN live warmup ready in {warm_call_ms:.0f} ms.",
@@ -651,9 +565,12 @@ def rollout_joint_policy(host, identity, args):
                         if callable(getattr(host.session, "new_episode", None)):
                             host.session.new_episode()
                     trace = rollout["RolloutTrace"](recording, recording_start, host.session)
+                    trace_ref[0] = trace
                     stack.enter_context(run_recording.recording(
                         args, loop="managed", model=family, prompt=args.instruction, **settings)).attach(host.session)
                     try:
+                        if callable(getattr(env, "align_tick", None)):
+                            env.align_tick()
                         praxis_single_arm_stateless = bool(getattr(args, "praxis_holesaw_single_arm", False))
                         rollout["run"](
                             env, host.session, mask, seconds=args.seconds, instruction=args.instruction,
@@ -665,12 +582,15 @@ def rollout_joint_policy(host, identity, args):
                             timestamp_observations=timestamp_observations, max_plan_rows=plan_rows,
                             temporal_history=temporal_history,
                             chunk_fusion=args.chunk_fusion, fusion_rows=args.fusion_rows,
-                            hold_gripper_rows=HOLD_GRIPPER_ROWS.get(family, 0),
+                            hold_gripper_rows=schedule.hold_gripper_rows,
                             state_padding=state_padding,
                             trace=trace,
                             committed_actions=committed,
-                            stream_observations=(declared.frame_stream if declared is not None
-                                                 else (family in {"longwam", "praxis1"} and not praxis_single_arm_stateless)),
+                            stream_observations=(
+                                sem_contract["frame_stream"]
+                                if sem_contract["frame_stream"] is not None
+                                else (family in {"longwam", "praxis1"} and not praxis_single_arm_stateless)
+                            ),
                             # Praxis encodes the window it is sent. With 20 or more observed frames between two predictions
                             # but fewer than a full 24, the Worker rebuilds the whole window at call time: 106-127 ms instead
                             # of 30 ms, whenever the count lands there (and on the second call of every run). 19 or fewer
@@ -679,10 +599,13 @@ def rollout_joint_policy(host, identity, args):
                             noise_seed=args.noise_seed,
                             predict_timeout=predict_timeout,
                             max_prediction_failures=max_prediction_failures,
-                            command_substeps=max(1, round(60 / args.control_hz)),
+                            command_substeps=1 if in_sim else max(1, round(60 / args.control_hz)),
                             joint1_offset=joint1_offset,
                             initial_call_ms=warm_call_ms,
                             image_fit=image_fit,
+                            joint_conditioner=joint_conditioner,
+                            gripper_target_kind=gripper_target_kind,
+                            committed_gripper_range=committed_gripper_range,
                         )
                     except KeyboardInterrupt:
                         pass
@@ -1009,7 +932,7 @@ def main():
 
     no_committed_families = {
         DECLARED_FAMILY, "praxis1", "gr00t", "molmoact2", "flux3-action",
-        "longwam", "dw05", "fastwam", "aw0", "isaac05", "dexmal",
+        "longwam", "dw05", "fastwam", "aw0", "isaac05", "dexmal", "rho", "dreamzero",
     }
     settings = argparse.ArgumentParser(prog=parser.prog)
     settings.add_argument("--seconds", type=float, default=300)
@@ -1046,6 +969,9 @@ def main():
     args.deployment = target.deployment
     args.soak_hours = target.soak_hours
     args.policy_family = family
+    args.semantics_doc = semantics
+    args.model_id = model_id or ""
+    args.checkpoint_uri = getattr(deployment, "checkpoint_uri", "") or ""
     args.praxis_holesaw_single_arm = family == "praxis1" and praxis_holesaw_single_arm(deployment.checkpoint_uri)
     args.praxis_holesaw_recipe_bimanual = (
         family == "praxis1"
@@ -1055,20 +981,30 @@ def main():
     praxis_holesaw_ft = args.praxis_holesaw_single_arm or args.praxis_holesaw_recipe_bimanual
     holesaw_checkpoint = any(
         token in ((model_id or "") + " " + (getattr(deployment, "checkpoint_uri", "") or "")).lower()
-        for token in ("holesaw", "conveyor")
+        for token in ("holesaw", "conveyor", "yam-ho")
     )
     args.dexmal_holesaw = family == "dexmal" and holesaw_checkpoint
     args.dw05_holesaw = family == "dw05" and holesaw_checkpoint
+    args.gr00t_holesaw = family == "gr00t" and holesaw_checkpoint
+    args.molmoact2_holesaw = family == "molmoact2" and holesaw_checkpoint
+    args.aw0_holesaw = family == "aw0" and holesaw_checkpoint
+    args.isaac05_holesaw = family == "isaac05" and holesaw_checkpoint
+    args.fastwam_holesaw = family == "fastwam" and holesaw_checkpoint
+    args.longwam_holesaw = family == "longwam" and holesaw_checkpoint
     args.joint1_offset = (
         float(np.pi) if family == "dexmal" and dexmal_legacy_pi_joint1(deployment.checkpoint_uri, model_id) else 0.0
     )
     if args.instruction is None:
-        args.instruction = (HOLESAW_INSTRUCTION
-                            if family in HOLESAW_FINE_TUNED_FAMILIES or holesaw_checkpoint
-                            or praxis_holesaw_ft
-                            or (family == "praxis1" and (target.praxis_holesaw_bimanual
-                                                         or praxis_holesaw_bimanual(deployment.checkpoint_uri)))
-                            else OmegaConf.load(LEFT_CONFIG).storage.language_instruction)
+        args.instruction = (
+            DEXMAL_LEGACY_INSTRUCTION
+            if family == "dexmal" and dexmal_legacy_pi_joint1(deployment.checkpoint_uri, model_id)
+            else HOLESAW_INSTRUCTION
+            if family in HOLESAW_FINE_TUNED_FAMILIES or holesaw_checkpoint
+            or praxis_holesaw_ft
+            or (family == "praxis1" and (target.praxis_holesaw_bimanual
+                                         or praxis_holesaw_bimanual(deployment.checkpoint_uri)))
+            else OmegaConf.load(LEFT_CONFIG).storage.language_instruction
+        )
     if args.plan_rows is not None and args.plan_rows < 1:
         settings.error("--plan-rows must be at least 1")
     args.noise_seed = target.noise_seed
@@ -1084,15 +1020,16 @@ def main():
         settings.error("--soak-hours must be finite and nonnegative")
     if args.prefetch_lead_steps is not None and args.prefetch_lead_steps < 0:
         settings.error("--prefetch-lead-steps must be nonnegative")
-    # Committed actions (RTC) need splice handoffs and at least one queued row.
+    # Committed actions (RTC) are enabled by default across all families; --no-committed-actions opts out to crossfade.
+    args.no_committed_actions = bool(getattr(args, "no_committed_actions", False))
     args.committed_actions = (
         not args.no_committed_actions if family == DECLARED_FAMILY else committed_enabled(family, args)
     )
     if args.fusion_rows is None:
         args.fusion_rows = (
-            6 if (family in {DECLARED_FAMILY, "rho"} and not args.committed_actions)
+            6 if (family in {DECLARED_FAMILY, "rho", "aw0", "longwam", "fastwam"} and not args.committed_actions)
             else 5 if (praxis_holesaw_ft and not args.committed_actions)
-            else 3 if (family in {"gr00t", "molmoact2", "fastwam", "dexmal", "dw05"} and not args.committed_actions)
+            else 3 if (family in {"gr00t", "molmoact2", "dexmal", "dw05", "dreamzero"} and not args.committed_actions)
             else 4
         )
     if args.chunk_fusion is None:
@@ -1101,11 +1038,8 @@ def main():
             if not args.committed_actions and (
                 family == DECLARED_FAMILY
                 or praxis_holesaw_ft
-                or args.dexmal_holesaw
-                or args.dw05_holesaw
-                or getattr(args, "no_committed_actions", False) and family in {
-                    "praxis1", "gr00t", "molmoact2", "flux3-action", "longwam", "fastwam", "aw0", "isaac05", "dexmal",
-                }
+                or args.no_committed_actions
+                or family in CHUNK_FUSION_DEFAULTS
             )
             else default_chunk_fusion(family, args.committed_actions)
         )
@@ -1138,17 +1072,21 @@ def main():
         if family == DECLARED_FAMILY
         else None
     )
+    needs_timestamp = family in {"isaac05", "verne"} or bool(
+        isinstance(semantics, dict) and semantics.get("episode_time")
+    )
+    host_enc_kw = {"observation_encoding": "jpeg"} if needs_timestamp else {}
     host = OrchestralSessionHost(
         deployment_id=target.deployment, instruction=args.instruction, policy_adapter=adapter,
         allow_camera_subset=family != "pi05" or target.soak_hours > 0,
         camera_map=effective_cam_map,
+        **host_enc_kw,
     )
     try:
         identity = host.open()
         if (
             args.committed_actions
             and not committed_explicit
-            and family in {DECLARED_FAMILY, "flux3-action", "dexmal"}
             and callable(getattr(host, "supports_committed_actions", None))
             and not host.supports_committed_actions()
         ):
@@ -1159,7 +1097,12 @@ def main():
             if not chunk_fusion_explicit:
                 args.chunk_fusion = "crossfade"
             if not fusion_rows_explicit:
-                args.fusion_rows = 6 if family == DECLARED_FAMILY else 3 if family == "dexmal" else 4
+                args.fusion_rows = (
+                    6 if family in {DECLARED_FAMILY, "rho", "aw0", "longwam", "fastwam"}
+                    else 5 if praxis_holesaw_ft
+                    else 3 if family in {"gr00t", "molmoact2", "dexmal", "dw05", "dreamzero"}
+                    else 4
+                )
         probe_state = None
         if family == DECLARED_FAMILY:
             grant = getattr(getattr(host, "_session", None), "grant", None)

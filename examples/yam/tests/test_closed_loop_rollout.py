@@ -871,6 +871,7 @@ class V4L2CacheTests(unittest.TestCase):
         camera._latest_rgb = np.full((3, 4, 3), 17, dtype=np.uint8)
         camera._latest_depth = np.zeros((3, 4, 1), dtype=np.uint16)
         camera._latest_frame_timestamp = timestamp
+        camera._latest_frame_monotonic = time.monotonic()
         camera._last_capture_error = None
         camera._read_wait_timeout_sec = 0.1
         camera._max_frame_age_sec = 1.0

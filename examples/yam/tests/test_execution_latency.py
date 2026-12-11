@@ -550,3 +550,169 @@ def test_non_rtc_crossfade_adapts_prefetch_lead_and_absorbs_late_hold_ticks(monk
     assert any("Prediction 2 accepted starting at row 1" in ev for ev in spike_trace.events)
     assert any("Prediction 3 dropped after" in ev for ev in spike_trace.events)
     assert "missed_boundary 1" in spike_out
+
+
+def test_rtc_committed_actions_adapts_prefetch_lead_from_warmup_and_rolling_p95(monkeypatch, capsys):
+    """Under committed_actions=True, effective_lead scales up from initial_call_ms / p95(call_ms) to prevent missed_boundary."""
+    import rollout_loop
+
+    sim_clock = _Clock()
+
+    class _DelayedFuture:
+        def __init__(self, ready_at, value):
+            self._ready_at = ready_at
+            self._value = value
+
+        def done(self):
+            return sim_clock.now >= self._ready_at
+
+        def result(self):
+            return self._value
+
+    class _AsyncClockPredictor:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def submit(self, function, *args, **kwargs):
+            t0 = sim_clock.now
+            _InlinePredictor.running = True
+            try:
+                value = function(*args, **kwargs)
+            finally:
+                _InlinePredictor.running = False
+            ready_at = sim_clock.now
+            sim_clock.now = t0
+            return _DelayedFuture(ready_at, value)
+
+        def shutdown(self, **kwargs):
+            pass
+
+    monkeypatch.setattr(rollout_loop, "ThreadPoolExecutor", _AsyncClockPredictor)
+    monkeypatch.setattr(rollout_loop.time, "monotonic", sim_clock.monotonic)
+    monkeypatch.setattr(rollout_loop.time, "sleep", sim_clock.sleep)
+
+    committed_lengths = []
+
+    class _RtcSlowSession:
+        grant = SimpleNamespace(io_spec=SimpleNamespace(cameras={"top": (4, 4)}))
+
+        def predict(self, *, state, committed_actions=None, **_kwargs):
+            sim_clock.now += 0.240  # 240 ms > static lead_steps=3 (200 ms at 15 Hz) -> needs adaptive lead >= 5
+            chunk = np.tile(np.asarray(state, dtype=np.float32), (16, 1))
+            chunk[:, :6] += 0.005 * np.arange(16)[:, None]
+            if committed_actions is not None:
+                committed_lengths.append(len(committed_actions))
+                chunk[: len(committed_actions)] = committed_actions
+            return SimpleNamespace(actions=chunk)
+
+    trace = _Trace()
+    rollout_loop.run(
+        _Env(), _RtcSlowSession(), _Mask(), seconds=3.0, instruction="go", shadow=False,
+        camera_bindings={"top": "front_camera_rgb"}, history_offsets=(), control_hz=15,
+        action_shape=(16, 7), max_plan_rows=12, lead_steps=3, chunk_fusion="splice",
+        committed_actions=True, model_label="dw05", trace=trace,
+        initial_call_ms=250.0,
+    )
+    out = capsys.readouterr().out
+    assert "missed_boundary" not in out
+    assert committed_lengths and all(k >= 5 for k in committed_lengths)
+
+
+def test_real_thread_crossfade_and_hold_wake_immediately_on_worker_response():
+    """Event-driven wakeup accepts and commands a mid-tick crossfade or held response in < 8 ms (not 66.7 ms)."""
+    import time as real_time
+    import rollout_loop
+
+    class _RealDelaySession:
+        grant = SimpleNamespace(io_spec=SimpleNamespace(cameras={"top": (32, 32)}))
+
+        def __init__(self, delay_s):
+            self.delay_s = delay_s
+
+        def predict(self, *, state, **_kwargs):
+            real_time.sleep(self.delay_s)
+            chunk = np.tile(np.asarray(state, dtype=np.float32), (16, 1))
+            chunk[:, :6] += 0.01 * (np.arange(16) + 1)[:, None]
+            return SimpleNamespace(actions=chunk)
+
+    class _RealEnv(_Env):
+        def get_obs(self):
+            return {"joint_positions": self.position.copy(), "front_camera_rgb": np.zeros((64, 64, 3), np.uint8)}
+
+    # 1) 15 Hz (66.7 ms period) crossfade with 4 substeps and 22 ms worker RPC (lands mid-tick between substeps):
+    #    both ready_to_accept_ms and accept_to_command_ms stay sub-5 ms instead of waiting for the next 15 Hz tick.
+    trace = _Trace()
+    rollout_loop.run(
+        _RealEnv(), _RealDelaySession(0.022), _Mask(), seconds=0.65, instruction="go", shadow=False,
+        camera_bindings={"top": "front_camera_rgb"}, history_offsets=(), control_hz=15,
+        action_shape=(16, 7), max_plan_rows=8, lead_steps=3, chunk_fusion="crossfade", fusion_rows=3,
+        command_substeps=4, model_label="molmoact2", trace=trace,
+    )
+    assert len(trace.commands) >= 3
+    for cmd in trace.commands:
+        assert cmd["ready_to_accept_ms"] < 8.0
+        assert cmd["accept_to_command_ms"] < 8.0
+        assert cmd["response_to_command_ms"] < 10.0
+    assert max(trace.tick_ms) < 8.0
+
+    # 2) Held cold-start / splice wakeup (78 ms RPC > 66.7 ms period -> lands 11 ms into tick 1, 55 ms before tick 2):
+    #    wakes immediately instead of sleeping out the remaining 55 ms of the held tick.
+    hold_trace = _Trace()
+    rollout_loop.run(
+        _RealEnv(), _RealDelaySession(0.078), _Mask(), seconds=0.60, instruction="go", shadow=False,
+        camera_bindings={"top": "front_camera_rgb"}, history_offsets=(), control_hz=15,
+        action_shape=(16, 7), max_plan_rows=4, lead_steps=0, chunk_fusion="splice",
+        command_substeps=4, model_label="molmoact2", trace=hold_trace,
+    )
+    assert len(hold_trace.commands) >= 2
+    for cmd in hold_trace.commands:
+        assert cmd["ready_to_accept_ms"] < 8.0
+
+
+def test_camera_resizing_runs_on_predictor_thread_when_history_is_stateless(clock, monkeypatch):
+    import rollout_loop
+
+    resize_on_control_thread = []
+    orig_frames = rollout_loop.frames_for_policy
+
+    def tracked_frames(*args, **kwargs):
+        resize_on_control_thread.append(not _InlinePredictor.running)
+        return orig_frames(*args, **kwargs)
+
+    monkeypatch.setattr(rollout_loop, "frames_for_policy", tracked_frames)
+
+    class _HiResEnv(_Env):
+        def get_obs(self):
+            return {"joint_positions": self.position.copy(), "front_camera_rgb": np.zeros((32, 32, 3), np.uint8)}
+
+    trace = _run(clock, env=_HiResEnv(), chunk_fusion="crossfade", stream_observations=True)
+    assert len(trace.commands) >= 3
+    assert resize_on_control_thread and not any(resize_on_control_thread)
+
+
+def test_rollout_trace_encodes_and_drains_camera_frames_off_capture_thread(tmp_path):
+    import threading
+    import time as real_time
+    import rerun as rr
+    from rollout_loop import record_camera_frame
+    from rollout_trace import RolloutTrace
+
+    rrd_path = tmp_path / "cam_trace.rrd"
+    recording = rr.RecordingStream("test_cam_trace")
+    frame_counts = {"belt": 0}
+    lock = threading.Lock()
+    t0 = real_time.monotonic()
+    with recording:
+        recording.save(rrd_path)
+        trace = RolloutTrace(recording, t0, SimpleNamespace(encoder="h264"))
+        try:
+            for i in range(6):
+                img = np.full((32, 48, 3), i * 20, dtype=np.uint8)
+                record_camera_frame(
+                    recording, {"top": "belt"}, frame_counts, lock, t0,
+                    "top", img, t0 + 0.01 * i, trace=trace,
+                )
+        finally:
+            trace.stop()
+    assert frame_counts["belt"] == 6
+    assert rrd_path.stat().st_size > 0

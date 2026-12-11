@@ -492,9 +492,14 @@ def main(argv: Optional[list] = None) -> int:
                     control_hz, mask.execution_summary)
         roles = identity["camera_mapping"].keys()
         camera_cfg = left_cfg["sensors"]["cameras"]
+        in_sim = bool(
+            os.environ.get("ORCHESTRAL_REALTIME_ROBOT_SOCKET")
+            or os.environ.get("ORC_REALTIME_ROBOT_SOCKET")
+        )
         camera_fps = {}
         camera_frames = None
-        if (not (eval_cfg.get("camera_server") or {}).get("enabled")
+        if (not in_sim
+                and not (eval_cfg.get("camera_server") or {}).get("enabled")
                 and all(str(cfg["device_id"]).startswith("/dev/") for cfg in camera_cfg.values())
                 and all(camera_cfg[RIG_CAMERAS[role]].get("enabled", True) for role in roles)):
             for role in roles:
@@ -521,8 +526,11 @@ def main(argv: Optional[list] = None) -> int:
         recording = trace = None
         try:
             rest = np.asarray(env.get_robot_state()["joint_positions"], dtype=np.float32).copy()
-            input(f"Instruction: {instruction!r}. Clear the workspace, then press Enter to start "
-                  "(Ctrl-C ends the rollout)... ")
+            if in_sim:
+                logger.info("Simulator socket active; skipping workspace Enter prompt.")
+            else:
+                input(f"Instruction: {instruction!r}. Clear the workspace, then press Enter to start "
+                      "(Ctrl-C ends the rollout)... ")
             telemetry = RolloutTelemetry(control_hz)
             import rerun as rr
 
@@ -548,6 +556,8 @@ def main(argv: Optional[list] = None) -> int:
                 with run_recording.recording(args, loop="rtc", prompt=instruction, model=host.policy_adapter,
                                              **settings) as recorder:
                     recorder.attach(host.session)  # upload="live" starts before the first Prediction
+                    if callable(getattr(env, "align_tick", None)):
+                        env.align_tick()
                     summary = run(env, host, mask, control_hz=control_hz, instruction=instruction,
                                   s_min=args.s_min, d_init=args.d_init, seconds=args.seconds, telemetry=telemetry,
                                   max_prediction_failures=args.max_prediction_failures, camera_frames=camera_frames,

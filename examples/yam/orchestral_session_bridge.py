@@ -82,7 +82,7 @@ def redial_session_transport(session: Any, *, timeout_s: Optional[float] = None)
         return False
     dead = getattr(session, "_dead", None)
     transport = getattr(session, "_transport", None)
-    if dead is None and not getattr(transport, "_closed", False):
+    if dead is None and getattr(transport, "_closed", False) is not True:
         return False
     required = ("_predict_lock", "_connection_options", "grant", "protocol", "_codecs",
                 "_negotiate_wire_encoding", "_prepare_encoders")
@@ -98,7 +98,7 @@ def redial_session_transport(session: Any, *, timeout_s: Optional[float] = None)
             return False
         dead = getattr(session, "_dead", None)
         transport = getattr(session, "_transport", None)
-        if dead is None and not getattr(transport, "_closed", False):
+        if dead is None and getattr(transport, "_closed", False) is not True:
             return False
         grant = session.grant
         prior_failures = int(getattr(session, "_redial_failures", 0))
@@ -590,6 +590,21 @@ def _startup_step(description: str):
         monitor.join()
 
 
+def _session_codec_kwargs(factory: Any, encoder: str) -> Dict[str, Any]:
+    """Low-latency H.264 encoder options when the SDK factory supports ``codec_options``."""
+    if encoder != "h264":
+        return {}
+    try:
+        import inspect
+
+        params = inspect.signature(factory).parameters
+    except (TypeError, ValueError):
+        return {}
+    if "codec_options" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return {"codec_options": {"video": {"preset": "ultrafast", "threads": 4}}}
+    return {}
+
+
 class OrchestralSessionHost:
     """One Orchestral prediction session for the entire evaluation."""
 
@@ -761,9 +776,11 @@ class OrchestralSessionHost:
             with _startup_step(f"requesting the Grant and validating the model contract for {self.deployment_id}"):
                 self._configure(deployment.io_spec)
             with _startup_step(f"opening the {self.observation_encoding} Session"), _quic_snapshots():
+                encoder = "mjpeg" if self.observation_encoding == "jpeg" else "h264"
                 session = deployment.session(
                     instruction=self.instruction or "",
-                    encoder="mjpeg" if self.observation_encoding == "jpeg" else "h264",
+                    encoder=encoder,
+                    **_session_codec_kwargs(deployment.session, encoder),
                 )
         except BaseException:
             client._http.close()
@@ -958,7 +975,13 @@ class OrchestralDirectHost(OrchestralSessionHost):
         grant = ConnectGrant.from_token(path.read_text().strip())
         self._configure(grant.io_spec)
         with _quic_snapshots():
-            session = Session(grant, instruction=self.instruction or "", encoder="mjpeg" if self.observation_encoding == "jpeg" else "h264")
+            encoder = "mjpeg" if self.observation_encoding == "jpeg" else "h264"
+            session = Session(
+                grant,
+                instruction=self.instruction or "",
+                encoder=encoder,
+                **_session_codec_kwargs(Session, encoder),
+            )
         self._session = session
         self._start_route_sampling(session)
         self.identity.update(deployment_id=grant.deployment_id, session_id=session.session_id,

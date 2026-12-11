@@ -16,6 +16,7 @@ Example:
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import subprocess
 import sys
@@ -127,6 +128,7 @@ def build_holesaw_sim_model(
     belt_speed_mps: float = 0.095,
     include_wrist_mount: bool = True,
     policy_rig_cameras: bool = False,
+    max_seconds: float = 34.0,
 ) -> Tuple[mujoco.MjModel, List[str], List[str]]:
     """Build the complete MuJoCo holesaw conveyor scene using the real i2rt YAM model."""
     from i2rt.robots.utils import ArmType, GripperType, combine_arm_and_gripper_xml
@@ -537,13 +539,26 @@ def build_holesaw_sim_model(
 
     xml_str = ET.tostring(root, encoding="unicode")
     if policy_rig_cameras:
-        _apply_policy_rig_cameras(root, belt_speed_mps=belt_speed_mps)
+        _apply_policy_rig_cameras(
+            root,
+            belt_speed_mps=belt_speed_mps,
+            holesaw_names=holesaw_names,
+            distractor_names=distractor_names,
+            max_seconds=max_seconds,
+        )
         xml_str = ET.tostring(root, encoding="unicode")
     model = mujoco.MjModel.from_xml_string(xml_str)
     return model, holesaw_names, distractor_names
 
 
-def _apply_policy_rig_cameras(root: ET.Element, *, belt_speed_mps: float) -> None:
+def _apply_policy_rig_cameras(
+    root: ET.Element,
+    *,
+    belt_speed_mps: float,
+    holesaw_names: Optional[List[str]] = None,
+    distractor_names: Optional[List[str]] = None,
+    max_seconds: float = 34.0,
+) -> None:
     """Configure the 3-camera YAM Holesaw cell (overhead + left/right wrist) matching real demos."""
     asset = root.find("asset")
     if asset is None:
@@ -632,9 +647,10 @@ def _apply_policy_rig_cameras(root: ET.Element, *, belt_speed_mps: float) -> Non
                 {"name": lname, "type": "box", "size": lsize, "pos": lpos, "rgba": "0.85 0.18 0.12 1"},
             )
 
-    # Spawn first hole saw promptly into the belt view (matching real episode timing).
-    y_step = max(0.45, 3.8 * belt_speed_mps)
-    y_first = 0.28
+    # Spawn hole saws continuously along the belt (exact 0.28 / 0.45 spacing at 0.06 m/s benchmark speed,
+    # scaling smoothly at faster belt speeds so saw #1 remains reachable from cold home).
+    y_step = max(0.45, 4.8 * belt_speed_mps)
+    y_first = max(0.28, 4.2 * belt_speed_mps)
     saw_positions = [
         ("holesaw_1_med", 0.505, y_first + 0.0 * y_step),
         ("holesaw_2_narrow", 0.490, y_first + 1.0 * y_step),
@@ -654,6 +670,82 @@ def _apply_policy_rig_cameras(root: ET.Element, *, belt_speed_mps: float) -> Non
             old_z = float(b.get("pos", "0 0 0").split()[2])
             nx, ny = pos_map[bname]
             b.set("pos", f"{nx:.4f} {ny:.4f} {old_z:.4f}")
+
+    for sname, sx, sy, rad, hh in (
+        (("holesaw_5_med", 0.505, y_first + 4.0 * y_step, 0.021, 0.026),
+         ("holesaw_6_wide", 0.520, y_first + 5.0 * y_step, 0.025, 0.025))
+        if max_seconds >= 20.0 else ()
+    ):
+        sz = BELT_TOP_Z + hh + 0.001
+        b = ET.SubElement(worldbody, "body", {"name": sname, "pos": f"{sx:.4f} {sy:.4f} {sz:.4f}", "quat": "1 0 0 0"})
+        ET.SubElement(b, "freejoint", {"name": f"{sname}_free"})
+        ET.SubElement(
+            b,
+            "geom",
+            {
+                "name": f"{sname}_cyl",
+                "type": "cylinder",
+                "size": f"{rad:.4f} {hh:.4f}",
+                "mass": "0.085",
+                "rgba": "0.96 0.96 0.97 1",
+                "friction": "1.8 0.01 0.002",
+                "condim": "4",
+                "solref": "0.014 1",
+                "solimp": "0.90 0.96 0.002",
+            },
+        )
+        ET.SubElement(
+            b,
+            "geom",
+            {
+                "name": f"{sname}_bore",
+                "type": "cylinder",
+                "size": f"{rad * 0.65:.4f} 0.001",
+                "pos": f"0 0 {hh + 0.0004:.4f}",
+                "rgba": "0.18 0.19 0.20 1",
+                "contype": "0",
+                "conaffinity": "0",
+                "mass": "0.0001",
+            },
+        )
+        if holesaw_names is not None:
+            holesaw_names.append(sname)
+
+    for dname, dx, dy in (
+        (("yellow_tri_5", 0.515, y_first + 4.5 * y_step),
+         ("yellow_tri_6", 0.490, y_first + 5.5 * y_step))
+        if max_seconds >= 20.0 else ()
+    ):
+        b = ET.SubElement(worldbody, "body", {"name": dname, "pos": f"{dx:.4f} {dy:.4f} {BELT_TOP_Z + 0.016:.4f}"})
+        ET.SubElement(b, "freejoint", {"name": f"{dname}_free"})
+        ET.SubElement(
+            b,
+            "geom",
+            {
+                "name": f"{dname}_base",
+                "type": "box",
+                "size": "0.022 0.022 0.014",
+                "mass": "0.045",
+                "rgba": "0.96 0.80 0.05 1",
+                "friction": "1.2 0.008 0.002",
+            },
+        )
+        ET.SubElement(
+            b,
+            "geom",
+            {
+                "name": f"{dname}_fin",
+                "type": "box",
+                "size": "0.014 0.026 0.015",
+                "euler": "0 0 0.52",
+                "rgba": "0.96 0.80 0.05 1",
+                "contype": "0",
+                "conaffinity": "0",
+                "mass": "0.0001",
+            },
+        )
+        if distractor_names is not None:
+            distractor_names.append(dname)
 
     # 1) left_wrist_cam on the active arm's gripper body.
     gripper_body = next(b for b in root.iter("body") if b.get("name") == "gripper")
@@ -981,9 +1073,10 @@ def _format_praxis_sim_frames(
     camera_shapes: Dict[str, Tuple[int, int]],
     *,
     letterbox: bool = False,
+    crop_400: bool = False,
 ) -> Dict[str, np.ndarray]:
-    """Format 640x480 sim renders: letterbox full 4:3 FoV for resize_with_padding checkpoints (Rho), or apply
-    the 15 Hz Holesaw training crop (rows 40:440 -> 640x400) and resize cleanly."""
+    """Format 640x480 sim renders: letterbox full 4:3 FoV for resize_with_padding checkpoints (Rho), apply the
+    15 Hz Praxis 640x400 crop when ``crop_400=True``, or resize the full 640x480 FoV matching ``rollout_loop``."""
     from rollout_loop import _resize_with_pad
 
     formatted: Dict[str, np.ndarray] = {}
@@ -993,12 +1086,37 @@ def _format_praxis_sim_frames(
         if letterbox:
             formatted[model_cam] = _resize_with_pad(raw, int(target_w), int(target_h))
         else:
-            if raw.shape[:2] == (480, 640):
+            if crop_400 and raw.shape[:2] == (480, 640) and (int(target_h), int(target_w)) != (360, 640):
                 raw = raw[40:440, :]
             formatted[model_cam] = np.ascontiguousarray(
                 cv2.resize(raw, (int(target_w), int(target_h)), interpolation=cv2.INTER_AREA)
             )
     return formatted
+
+
+def _import_sim_host():
+    """Import Orchestral's wall-clock ``SimHost`` from either ``orchestral.realtime`` or ``benchmark-py``."""
+    try:
+        from orchestral.realtime.host import SimHost
+
+        return SimHost
+    except ImportError:
+        pass
+    try:
+        from orchestral.bench.realtime.sim_host import SimHost
+
+        return SimHost
+    except ImportError:
+        import orchestral
+
+        bench_src = Path(orchestral.__file__).resolve().parents[2] / "components" / "benchmark-py" / "src"
+        if bench_src.is_dir():
+            if str(bench_src) not in sys.path:
+                sys.path.insert(0, str(bench_src))
+            from orchestral.bench.realtime.sim_host import SimHost
+
+            return SimHost
+        raise
 
 
 def run_policy_simulation(
@@ -1018,10 +1136,14 @@ def run_policy_simulation(
     stream_observations: Optional[bool] = None,
     observation_encoding: str = "jpeg",
     noise_seed: Optional[int] = None,
+    clock_mode: str = "lockstep",
+    predict_delay: Optional[str] = None,
     out_video: Optional[Path] = None,
     video_fps: int = 15,
 ) -> Dict[str, Any]:
     """Run closed-loop MuJoCo physics sim driven by an Orchestral policy (local Grant or Deployment)."""
+    if clock_mode not in ("lockstep", "realtime"):
+        raise ValueError(f"clock_mode must be 'lockstep' or 'realtime', got {clock_mode!r}")
     import json
     from orchestral_session_bridge import (
         DECLARED_ADAPTER,
@@ -1069,6 +1191,15 @@ def run_policy_simulation(
         finally:
             client._http.close()
 
+    from policy_resolver import dexmal_legacy_pi_joint1
+
+    if (
+        detected_family == "dexmal"
+        and dexmal_legacy_pi_joint1(checkpoint_uri, model_id)
+        and instruction == "Pick up the hole saws from the moving conveyor belt and place them in the red case"
+    ):
+        instruction = "Pick three hole saws from the moving conveyor belt and place them in the red case."
+
     if policy_adapter is None:
         if semantics is not None and (deployment_id is None or detected_family == "declared"):
             policy_adapter = DECLARED_ADAPTER
@@ -1100,10 +1231,18 @@ def run_policy_simulation(
         )
     else:
         assert deployment_id is not None
+        needs_timestamp = detected_family in {"isaac05", "verne"} or bool(
+            isinstance(semantics, dict) and semantics.get("episode_time")
+        )
+        eff_encoding = (
+            "jpeg"
+            if needs_timestamp
+            else ("h264" if observation_encoding == "jpeg" else observation_encoding)
+        )
         host = OrchestralSessionHost(
             deployment_id=deployment_id,
             instruction=instruction,
-            observation_encoding="h264" if observation_encoding == "jpeg" else observation_encoding,
+            observation_encoding=eff_encoding,
             policy_adapter=policy_adapter,
             allow_camera_subset=(policy_adapter != "pi05_yam_red_cap"),
             camera_map=(semantics.get("camera_map") if is_declared and isinstance(semantics, dict) else None),
@@ -1113,6 +1252,7 @@ def run_policy_simulation(
         belt_speed_mps=belt_speed_mps,
         include_wrist_mount=False,
         policy_rig_cameras=True,
+        max_seconds=max_seconds,
     )
     data = mujoco.MjData(model)
 
@@ -1153,30 +1293,20 @@ def run_policy_simulation(
         identity = host.open()
         from chunk_fusion import ChunkPlan
         from gripper_aperture import command_gripper_aperture
-        from managed_rollout import (
-            COMMITTED_ACTIONS_DEFAULT_OFF,
-            CONTROL_HZ_30_FAMILIES,
-            HOLD_GRIPPER_ROWS,
-            ISAAC_BIMANUAL_CONTROL_HZ,
+        from managed_rollout import holesaw_declared_poses
+        from policy_resolver import (
             ISAAC_PARKED_RIGHT_ARM,
-            LETTERBOX_CAMERA_FAMILIES,
             PARKED_RIGHT_ARM_FAMILIES,
-            conveyor_plan_rows,
-            dexmal_legacy_pi_joint1,
-            holesaw_declared_poses,
+            PRAXIS_MAX_OBSERVED_ROWS,
+            build_yam_kinematics_and_conditioner,
+            extract_semantics_contract,
             praxis_holesaw_recipe_bimanual,
             praxis_holesaw_single_arm as _is_praxis_sa,
+            resolve_rollout_schedule,
         )
         from rollout_compare import count_grasps
         from rollout_loop import checked_chunk
         from temporal_joint_history import TemporalJointHistory
-        from tool_pose_actions import (
-            HolesawBimanualActions,
-            HolesawRecipeBimanualActions,
-            HolesawRhoActions,
-            HolesawSingleArmActions,
-            HolesawVerneActions,
-        )
 
         fam = detected_family or ("declared" if policy_adapter == DECLARED_ADAPTER else "pi05")
         declared = None
@@ -1189,91 +1319,70 @@ def run_policy_simulation(
         praxis_single_arm = is_praxis and _is_praxis_sa(checkpoint_uri) and identity["state_dim"] == 8
         praxis_recipe_bi = is_praxis and praxis_holesaw_recipe_bimanual(checkpoint_uri)
         praxis_ft = praxis_single_arm or praxis_recipe_bi
-        dexmal_ft = fam == "dexmal"
-        joint1_offset = float(np.pi) if fam == "dexmal" and dexmal_legacy_pi_joint1(checkpoint_uri, model_id) else 0.0
-        timestamp_obs = declared.episode_time if declared is not None else (fam in {"verne", "isaac05"})
-        temporal_history = TemporalJointHistory(identity["history_rows"]) if "history_rows" in identity else None
 
-        hz = float(
-            control_hz
-            or (
-                declared.control_rate_hz if declared is not None
-                else ISAAC_BIMANUAL_CONTROL_HZ if (bimanual_14 and fam == "isaac05")
-                else 30.0 if fam in CONTROL_HZ_30_FAMILIES
-                else 15.0
-            )
+        sem_contract = extract_semantics_contract(
+            semantics,
+            declared=declared,
+            family=fam,
+            checkpoint_uri=checkpoint_uri,
+            model_id=model_id,
         )
+        joint1_offset = float(sem_contract["joint1_offset"])
+        timestamp_obs = bool(sem_contract["episode_time"])
+        image_fit = sem_contract["camera_fit"]
+        letterbox_fit = image_fit == "pad"
+        gripper_target_kind = sem_contract["gripper_target_kind"]
+        committed_gripper_range = sem_contract["committed_gripper_range"]
 
-        pose_actions = declared
-        if declared is None and (is_praxis or fam in {"rho", "verne"}):
-            if fam == "rho":
-                adapter_cls = HolesawRhoActions
-                tool_body = "rho_tool"
-                step_rad = 0.16
-            elif fam == "verne":
-                adapter_cls = HolesawVerneActions
-                tool_body = "gripper"
-                step_rad = 0.12
-            elif policy_adapter == PRAXIS_HOLESAW_BIMANUAL:
-                adapter_cls = HolesawBimanualActions
-                tool_body = "grasp_site"
-                step_rad = 0.12
-            elif identity["state_dim"] == 16 or praxis_holesaw_recipe_bimanual(checkpoint_uri):
-                adapter_cls = HolesawRecipeBimanualActions
-                tool_body = "grasp_site"
-                step_rad = 0.12
-            else:
-                adapter_cls = HolesawSingleArmActions
-                tool_body = "grasp_site"
-                step_rad = 0.12
-            pose_actions = adapter_cls(
-                model_path=Path(__file__).with_name("configs") / "yam_holesaw_kinematics.urdf",
-                base_body="base",
-                tool_body=tool_body,
-                joint_names=[f"joint{i}" for i in range(1, 7)],
-                max_joint_step_rad=step_rad,
-                control_hz=hz,
-            )
-
-        horizon = int(identity["action_horizon"])
         default_no_committed = (
             no_committed_actions
             or praxis_ft
-            or dexmal_ft
-            or fam in COMMITTED_ACTIONS_DEFAULT_OFF
-            or fam == "dw05"
+            or (is_declared and "ee50" in checkpoint_uri.lower() and "rtc" not in checkpoint_uri.lower())
+            or fam in {"dexmal", "dw05", "gr00t", "molmoact2", "aw0", "fastwam", "longwam", "rho", "dreamzero"}
         )
-        use_committed = (not default_no_committed) and host.supports_committed_actions()
+        worker_supports_rtc = (not default_no_committed) and host.supports_committed_actions()
+        schedule = resolve_rollout_schedule(
+            fam,
+            identity,
+            declared=declared,
+            semantics=semantics,
+            control_hz=control_hz,
+            committed_actions=worker_supports_rtc,
+            no_committed_actions=(not worker_supports_rtc),
+            plan_rows=plan_rows,
+            prefetch_lead_steps=prefetch_lead_steps,
+            praxis_holesaw_ft=praxis_ft,
+            policy_adapter=policy_adapter,
+        )
+        hz = schedule.control_hz
+        use_committed = schedule.committed_actions
+        eff_plan_rows = schedule.plan_rows
+        lead = schedule.lead_steps
+        fusion_mode = schedule.chunk_fusion
+        blend_rows = schedule.fusion_rows
 
-        if plan_rows is not None:
-            eff_plan_rows = int(plan_rows)
-        elif declared is not None:
-            eff_plan_rows = horizon if use_committed else min(horizon, max(6, round(0.93 * hz)))
-        else:
-            eff_plan_rows = conveyor_plan_rows(
-                fam, hz, horizon, praxis_cold_start=praxis_ft, bimanual_isaac=bimanual_14
-            )
+        pose_actions, joint_conditioner, temporal_history = build_yam_kinematics_and_conditioner(
+            fam,
+            identity,
+            control_hz=hz,
+            declared=declared,
+            policy_adapter=policy_adapter,
+            checkpoint_uri=checkpoint_uri,
+            model_id=model_id,
+            praxis_single_arm=praxis_single_arm,
+            praxis_recipe_bimanual=praxis_recipe_bi,
+            enable_joint_conditioner=True,
+        )
 
         use_stream_obs = (
-            (declared.frame_stream if declared is not None else (fam in {"longwam", "praxis1"} and not praxis_single_arm))
+            (
+                sem_contract["frame_stream"]
+                if sem_contract["frame_stream"] is not None
+                else (fam in {"longwam", "praxis1"} and not praxis_single_arm)
+            )
             if stream_observations is None
             else bool(stream_observations)
         )
-        if prefetch_lead_steps is not None:
-            lead = int(prefetch_lead_steps)
-        elif declared is not None:
-            lead = min(int(math.ceil((0.6 if use_committed else 0.5) * hz)), eff_plan_rows - 1)
-        elif policy_adapter == "pi05_yam_red_cap":
-            lead = min(4, eff_plan_rows - 1) if use_committed else 0
-        else:
-            default_lead = {
-                "verne": 1, "gr00t": 2, "flux3-action": 4, "longwam": 6, "rho": 9, "aw0": 7,
-                "dw05": 4 if not use_committed else 3, "praxis1": 6, "molmoact2": 3, "fastwam": 3,
-                "dreamzero": 4, "dexmal": 3,
-            }.get(fam, max(3, round(0.25 * hz)))
-            if fam == "flux3-action" and "history_rows" in identity and use_committed:
-                default_lead = 7
-            lead = min(default_lead, eff_plan_rows - 1)
 
         phys_dt = float(model.opt.timestep)
         ctrl_steps = max(1, int(round((1.0 / hz) / phys_dt)))
@@ -1288,24 +1397,192 @@ def run_policy_simulation(
         max_reach_x = -10.0
         min_belt_z = 10.0
 
-        fusion_mode = "splice" if use_committed else "crossfade"
-        blend_rows = (
-            6 if (declared is not None and not use_committed)
-            else 5 if (praxis_ft and not use_committed)
-            else max(3, round(0.20 * hz)) if not use_committed
-            else 4
-        )
         chunk_plan = (
             None if policy_adapter == "pi05_yam_red_cap"
-            else ChunkPlan(fusion_mode, blend_rows=blend_rows, hold_gripper_rows=HOLD_GRIPPER_ROWS.get(fam, 0))
+            else ChunkPlan(fusion_mode, blend_rows=blend_rows, hold_gripper_rows=schedule.hold_gripper_rows)
         )
         queued: List[np.ndarray] = []
+        queued_raw: List[np.ndarray] = []
         predict_latencies_ms: List[float] = []
         prev_q6_safe: Optional[np.ndarray] = None
+        prev_g_safe: Optional[float] = None
         done_t: Optional[float] = None
         observed_since_predict = 0
         sim_start_time = float(data.time)
         host.begin_episode()
+        realtime_metrics: Optional[Dict[str, Any]] = None
+
+        if clock_mode == "realtime":
+            if policy_adapter == "pi05_yam_red_cap":
+                raise ValueError("--clock realtime for pi05 uses rtc_rollout; pass a session-backed policy adapter")
+            import tempfile
+            import time
+            from holesaw_sim_env import HolesawSimEnv, ROLE_TO_RIG_CAMERA
+            from launch_yaml_eval_molmoact import OrchestralSimRobotEnv, resolve_bimanual_execution_mask
+            from orchestral.realtime.faults import DelayModel, rng_for
+            import rollout_loop
+
+            SimHost = _import_sim_host()
+            cam_shapes_rt = dict(host.session.grant.io_spec.cameras)
+            crop_400 = bool(
+                is_praxis
+                and not letterbox_fit
+                and all((int(th), int(tw)) != (360, 640) for th, tw in cam_shapes_rt.values())
+            )
+            delay_spec = DelayModel.parse(predict_delay) if predict_delay else None
+            delay_rng = rng_for(0 if noise_seed is None else noise_seed, "predict_delay")
+            renderer.close()
+            renderer = None  # type: ignore[assignment]
+
+            class _SessionProxy:
+                def __init__(self, inner: Any) -> None:
+                    self._inner = inner
+                    self.grant = inner.grant
+
+                def __getattr__(self, name: str) -> Any:
+                    return getattr(self._inner, name)
+
+                def predict(self, **kwargs: Any) -> Any:
+                    nonlocal chunks_requested
+                    t0 = time.monotonic()
+                    resp = self._inner.predict(**kwargs)
+                    if delay_spec is not None:
+                        extra = delay_spec.sample(delay_rng)
+                        if extra > 0:
+                            time.sleep(extra)
+                    predict_latencies_ms.append((time.monotonic() - t0) * 1000.0)
+                    chunks_requested += 1
+                    return resp
+
+            sim_env = HolesawSimEnv(
+                belt_speed_mps=belt_speed_mps,
+                target_count=target_count,
+                control_hz=hz,
+                max_seconds=max_seconds,
+                cameras=tuple(identity["camera_mapping"].keys()),
+                crop_400=crop_400,
+                instruction=instruction,
+                out_video=out_video,
+                video_fps=video_fps,
+            )
+            first_obs = sim_env.reset(seed=0)
+            action_shape = (int(identity["action_horizon"]), int(identity["action_dim"]))
+            bindings = {model_cam: ROLE_TO_RIG_CAMERA[role] for role, model_cam in identity["camera_mapping"].items()}
+            wrapped_session = _SessionProxy(host.session)
+
+            warm_cams = rollout_loop.frames_for_policy(
+                first_obs["cameras"],
+                host.session.grant.io_spec.cameras,
+                bindings,
+                image_fit="pad" if letterbox_fit else "stretch",
+            )
+            warm_hist_inputs = None
+            if temporal_history is not None:
+                warm_hist = TemporalJointHistory(identity["history_rows"])
+                warm_hist.observe(warm_cams, first_obs["state"])
+                warm_cams, warm_hist_inputs = warm_hist.inputs()
+            _, warm_elapsed = checked_chunk(
+                wrapped_session,
+                warm_cams,
+                first_obs["state"].copy(),
+                instruction,
+                episode_start=True,
+                action_shape=action_shape,
+                model_label=fam,
+                pose_actions=pose_actions,
+                matrix_policy=(fam == "praxis1"),
+                observation_time=0.0 if timestamp_obs else None,
+                max_plan_rows=eff_plan_rows,
+                history_inputs=warm_hist_inputs,
+                state_padding=state_padding,
+                noise_seed=noise_seed,
+                predict_timeout=45.0,
+                joint1_offset=joint1_offset,
+                joint_conditioner=joint_conditioner,
+                committed_gripper_range=committed_gripper_range,
+            )
+            if callable(getattr(host.session, "new_episode", None)):
+                host.session.new_episode()
+            chunks_requested = 0
+            predict_latencies_ms.clear()
+
+            with tempfile.TemporaryDirectory(prefix="holesaw-simhost-") as sock_dir:
+                sock_path = str(Path(sock_dir) / "sim.sock")
+                sim_host = SimHost(
+                    sim_env,
+                    first_observation=first_obs,
+                    control_hz=hz,
+                    action_dim=sim_env.action_dim,
+                    hold_action=lambda last: sim_env.realtime_hold_action(last, sim_env.action_dim),
+                    max_ticks=n_ticks,
+                    socket_path=sock_path,
+                    prompt=instruction,
+                )
+                sim_host.start()
+                robot_env = OrchestralSimRobotEnv(
+                    sock_path,
+                    bimanual=True,
+                    is_finished=lambda: sim_host.wait_finished(0.0),
+                )
+                try:
+                    mask = resolve_bimanual_execution_mask(
+                        bimanual=True,
+                        active_arm_side="left",
+                        execution_mode="active_arm_hold",
+                        both_arm_max_delta=([0.5] * 6 + [1.0]) * 2,
+                    )
+                    robot_env.align_tick()
+                    try:
+                        rollout_loop.run(
+                            robot_env,
+                            wrapped_session,
+                            mask,
+                            seconds=max_seconds + 2.0,
+                            instruction=instruction,
+                            shadow=False,
+                            lead_steps=lead,
+                            camera_bindings=bindings,
+                            history_offsets=(),
+                            control_hz=hz,
+                            action_shape=action_shape,
+                            model_label=fam,
+                            pose_actions=pose_actions,
+                            matrix_policy=(fam == "praxis1"),
+                            timestamp_observations=timestamp_obs,
+                            max_plan_rows=eff_plan_rows,
+                            temporal_history=temporal_history,
+                            chunk_fusion=fusion_mode,
+                            fusion_rows=blend_rows,
+                            hold_gripper_rows=schedule.hold_gripper_rows,
+                            state_padding=state_padding,
+                            committed_actions=use_committed,
+                            stream_observations=use_stream_obs,
+                            max_observed_rows=PRAXIS_MAX_OBSERVED_ROWS if is_praxis else None,
+                            noise_seed=noise_seed,
+                            predict_timeout=15.0,
+                            max_prediction_failures=3,
+                            command_substeps=1,
+                            joint1_offset=joint1_offset,
+                            initial_call_ms=warm_elapsed * 1000.0,
+                            image_fit=image_fit,
+                            joint_conditioner=joint_conditioner,
+                            gripper_target_kind=gripper_target_kind,
+                            committed_gripper_range=committed_gripper_range,
+                        )
+                    except KeyboardInterrupt:
+                        pass
+                finally:
+                    robot_env.close()
+                    realtime_metrics = sim_host.stop()
+                    sim_env.close()
+            data = sim_env.data
+            q_history = list(sim_env.q_history)
+            diag = sim_env.success_diagnostics
+            max_reach_x = float(diag.get("max_reach_x_m", max_reach_x))
+            min_belt_z = float(diag["min_belt_z_m"]) if diag.get("min_belt_z_m") is not None else min_belt_z
+            saw_min_dist = float(diag.get("saw_min_dist_m", saw_min_dist))
+            distractor_min_dist = float(diag.get("distractor_min_clearance_m", distractor_min_dist))
+            n_ticks = 0  # skip lockstep loop below
 
         for tick in range(n_ticks):
             t_sim = float(data.time)
@@ -1323,7 +1600,11 @@ def run_policy_simulation(
                     images_tick[role] = renderer.render().copy()
                 cam_shapes = dict(host.session.grant.io_spec.cameras)
                 formatted_tick = _format_praxis_sim_frames(
-                    images_tick, identity["camera_mapping"], cam_shapes, letterbox=(fam in LETTERBOX_CAMERA_FAMILIES)
+                    images_tick,
+                    identity["camera_mapping"],
+                    cam_shapes,
+                    letterbox=letterbox_fit,
+                    crop_400=is_praxis,
                 )
                 temporal_history.observe(formatted_tick, q_meas)
 
@@ -1336,7 +1617,9 @@ def run_policy_simulation(
 
                 chunks_requested += 1
                 if policy_adapter == "pi05_yam_red_cap":
-                    kept_prefix = np.asarray(queued, dtype=np.float32) if (use_committed and len(queued) > 0) else None
+                    kept_prefix = (
+                        np.asarray(queued_raw, dtype=np.float32) if (use_committed and len(queued_raw) > 0) else None
+                    )
                     t_req = float(os.times().elapsed)
                     pred = host.act(
                         images,
@@ -1346,13 +1629,27 @@ def run_policy_simulation(
                         committed_actions=kept_prefix,
                     )
                     predict_latencies_ms.append((float(os.times().elapsed) - t_req) * 1000.0)
-                    rows = np.asarray(pred["actions"], dtype=np.float32)[:eff_plan_rows]
+                    raw_rows = np.asarray(pred["actions"], dtype=np.float32)[:eff_plan_rows]
+                    rows = raw_rows
+                    if joint_conditioner is not None and len(rows):
+                        rows = joint_conditioner.condition(
+                            rows,
+                            q_meas,
+                            prefix_len=0 if kept_prefix is None else len(kept_prefix),
+                            episode_start=(chunks_requested == 1),
+                            project_z=True,
+                        )
+                    queued_raw = [row for row in raw_rows]
                     queued = [row for row in rows]
                 else:
                     assert chunk_plan is not None
                     cam_shapes = dict(host.session.grant.io_spec.cameras)
                     policy_cams = _format_praxis_sim_frames(
-                        images, identity["camera_mapping"], cam_shapes, letterbox=(fam in LETTERBOX_CAMERA_FAMILIES)
+                        images,
+                        identity["camera_mapping"],
+                        cam_shapes,
+                        letterbox=letterbox_fit,
+                        crop_400=is_praxis,
                     )
                     history_inputs = None
                     if temporal_history is not None:
@@ -1382,6 +1679,8 @@ def run_policy_simulation(
                                 noise_seed=noise_seed,
                                 predict_timeout=call_timeout,
                                 joint1_offset=joint1_offset,
+                                joint_conditioner=joint_conditioner,
+                                committed_gripper_range=committed_gripper_range,
                             )
                             break
                         except Exception:
@@ -1402,7 +1701,11 @@ def run_policy_simulation(
                     images[role] = renderer.render().copy()
                 cam_shapes = dict(host.session.grant.io_spec.cameras)
                 obs_cams = _format_praxis_sim_frames(
-                    images, identity["camera_mapping"], cam_shapes, letterbox=(fam in LETTERBOX_CAMERA_FAMILIES)
+                    images,
+                    identity["camera_mapping"],
+                    cam_shapes,
+                    letterbox=letterbox_fit,
+                    crop_400=is_praxis,
                 )
                 obs_state = pose_actions.state(q_meas, matrix_policy=(fam == "praxis1")) if pose_actions else q_meas.copy()
                 if joint1_offset and pose_actions is None:
@@ -1417,15 +1720,15 @@ def run_policy_simulation(
             if chunk_plan is not None:
                 q7_cmd = chunk_plan.pop()[1] if len(chunk_plan) else q_meas
             else:
+                if queued_raw:
+                    queued_raw.pop(0)
                 q7_cmd = queued.pop(0) if queued else q_meas
             # Apply the live rollout's 0.5 rad encoder-lead delta cap + joint limits.
             delta = np.clip(q7_cmd[:6] - q_meas[:6], -0.5, 0.5)
             q6_safe = np.clip(q_meas[:6] + delta, YAM_JOINT_MIN, YAM_JOINT_MAX)
-            g_safe = float(np.clip(command_gripper_aperture(q7_cmd[6], fam), 0.0, 1.0))
+            g_safe = float(np.clip(command_gripper_aperture(q7_cmd[6], fam, target_kind=gripper_target_kind), 0.0, 1.0))
             if temporal_history is not None:
                 temporal_history.commanded(np.r_[q6_safe, g_safe].astype(np.float32))
-            data.ctrl[6] = FINGER_MAX_Q * g_safe
-            data.ctrl[7] = FINGER_MAX_Q * g_safe
             data.ctrl[8] = float(belt_speed_mps)
 
             substeps = max(1, round(60.0 / hz))
@@ -1434,13 +1737,17 @@ def run_policy_simulation(
             for sub_i in range(1, substeps + 1):
                 alpha = sub_i / substeps
                 q6_sub = q6_safe if prev_q6_safe is None else ((1.0 - alpha) * prev_q6_safe + alpha * q6_safe)
+                g_sub = g_safe if prev_g_safe is None else ((1.0 - alpha) * prev_g_safe + alpha * g_safe)
                 for k in range(6):
                     data.ctrl[k] = float(q6_sub[k])
+                data.ctrl[6] = FINGER_MAX_Q * float(g_sub)
+                data.ctrl[7] = FINGER_MAX_Q * float(g_sub)
                 n_s = rem_steps if sub_i == substeps else min(steps_per_sub, rem_steps)
                 for _ in range(n_s):
                     mujoco.mj_step(model, data)
                 rem_steps -= n_s
             prev_q6_safe = q6_safe.copy()
+            prev_g_safe = float(g_safe)
 
             p_grasp = data.site_xpos[grasp_site_id]
             max_reach_x = max(max_reach_x, float(p_grasp[0]))
@@ -1475,7 +1782,8 @@ def run_policy_simulation(
                 elif t_sim - done_t >= 1.5:
                     break
     finally:
-        renderer.close()
+        if renderer is not None:
+            renderer.close()
         host.close()
 
     holesaws_in_case = [
@@ -1527,6 +1835,7 @@ def run_policy_simulation(
         "physical_distractors_in_case": distractors_in_case,
         "distractor_min_clearance_m": round(distractor_min_dist, 3),
         "holesaw_final_positions": holesaw_positions,
+        "realtime": realtime_metrics,
         "success": len(holesaws_in_case) >= target_count and len(distractors_in_case) == 0,
         "out_video": str(out_video) if out_video else None,
     }
@@ -1548,6 +1857,18 @@ def main() -> None:
     p.add_argument("--prefetch-lead-steps", type=int, default=None, help="Committed prefix lead steps")
     p.add_argument("--no-committed-actions", action="store_true", help="Disable committed actions")
     p.add_argument("--noise-seed", type=int, default=None, help="Optional fixed noise seed per prediction")
+    p.add_argument(
+        "--clock",
+        choices=("lockstep", "realtime"),
+        default="lockstep",
+        help="Simulator clock mode: lockstep (freeze sim during predict) or realtime (orchestral SimHost + rollout_loop)",
+    )
+    p.add_argument(
+        "--predict-delay",
+        type=str,
+        default=None,
+        help="Optional orchestral.realtime.faults.DelayModel spec in realtime mode (e.g. 'base=280ms,std=15ms')",
+    )
     args = p.parse_args()
     if args.grant is not None or args.deployment is not None:
         res = run_policy_simulation(
@@ -1563,6 +1884,8 @@ def main() -> None:
             prefetch_lead_steps=args.prefetch_lead_steps,
             no_committed_actions=args.no_committed_actions,
             noise_seed=args.noise_seed,
+            clock_mode=args.clock,
+            predict_delay=args.predict_delay,
             out_video=args.out_video,
         )
         print(res)

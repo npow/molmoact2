@@ -1,0 +1,15 @@
+{
+  "control_rate_hz": 30,
+  "state": [
+    {"name": "left_joints", "kind": "joint_position", "width": 6, "group": "left"},
+    {"name": "left_gripper", "kind": "gripper", "width": 1, "group": "left", "open_value": 1.0, "closed_value": 0.0},
+    {"name": "right_joints", "kind": "joint_position", "width": 6, "group": "right", "undriven_value": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
+    {"name": "right_gripper", "kind": "gripper", "width": 1, "group": "right", "open_value": 1.0, "closed_value": 0.0, "undriven_value": [1.0]}
+  ],
+  "action": [
+    {"name": "left_joints", "kind": "joint_position", "width": 6, "group": "left", "reference": "absolute"},
+    {"name": "left_gripper", "kind": "gripper", "width": 1, "group": "left", "open_value": 1.0, "closed_value": 0.0, "reference": "absolute"},
+    {"name": "right_joints", "kind": "joint_position", "width": 6, "group": "right", "reference": "absolute", "undriven_value": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
+    {"name": "right_gripper", "kind": "gripper", "width": 1, "group": "right", "open_value": 1.0, "closed_value": 0.0, "reference": "absolute", "undriven_value": [1.0]}
+  ]
+}

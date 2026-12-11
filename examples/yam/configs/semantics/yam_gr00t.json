@@ -1,0 +1,11 @@
+{
+  "control_rate_hz": 15,
+  "state": [
+    {"name": "joints", "kind": "joint_position", "width": 6},
+    {"name": "gripper", "kind": "gripper", "width": 1, "open_value": 1.0, "closed_value": 0.0}
+  ],
+  "action": [
+    {"name": "joints", "kind": "joint_position", "width": 6, "reference": "absolute"},
+    {"name": "gripper", "kind": "gripper", "width": 1, "open_value": 1.0, "closed_value": 0.0, "reference": "absolute", "committed_range": [0.0, 0.95]}
+  ]
+}

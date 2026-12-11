@@ -774,6 +774,157 @@ def _reset_can_channel(channel: str) -> None:
         logger.warning("CAN reset for channel %r failed (%s); continuing without it", channel, detail)
 
 
+_SIM_PARKED_RIGHT_ARM = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+_SIM_CAMERA_ROLE_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "top": ("front_camera_rgb", "top", "overhead_cam"),
+    "left": ("left_camera_rgb", "left", "left_wrist_cam"),
+    "right": ("right_camera_rgb", "right", "right_wrist_cam"),
+}
+_SIM_ROLE_TO_RIG_KEY: Dict[str, str] = {
+    "top": "front_camera_rgb",
+    "left": "left_camera_rgb",
+    "right": "right_camera_rgb",
+}
+
+
+def _sim_socket_path() -> Optional[str]:
+    """Return the active Orchestral real-time simulator socket path, or None on physical hardware."""
+    return (
+        os.environ.get("ORCHESTRAL_REALTIME_ROBOT_SOCKET")
+        or os.environ.get("ORC_REALTIME_ROBOT_SOCKET")
+        or None
+    )
+
+
+class _SimRobotHandle:
+    def __init__(self, dofs: int) -> None:
+        self._dofs = int(dofs)
+
+    def num_dofs(self) -> int:
+        return self._dofs
+
+
+class OrchestralSimRobotEnv:
+    """`RobotEnv`-compatible adapter backed by `orchestral.realtime.robot.OrchestralSimRobot`.
+
+    Connects with `info` only so the simulator's wall-time clock remains paused during model/IK
+    warmup until `align_tick()` or the first `get_obs()` call.
+    """
+
+    def __init__(
+        self,
+        socket_path: str,
+        *,
+        bimanual: bool = True,
+        camera_roles: Optional[Collection[str]] = None,
+        camera_frame_callback: Optional[Callable[[str, np.ndarray, float], None]] = None,
+        timed_camera_frame_callback: Optional[Callable[[str, np.ndarray, float, float | None], None]] = None,
+        is_finished: Optional[Callable[[], bool]] = None,
+    ) -> None:
+        from orchestral.realtime.robot import OrchestralSimRobot, OrchestralSimRobotConfig
+        from orchestral.realtime.wire import WireError
+
+        self._wire_error_cls = WireError
+        self._is_finished = is_finished
+        self._robot = OrchestralSimRobot(OrchestralSimRobotConfig(socket_path=socket_path))
+        self._robot.connect()
+        info = self._robot.info
+        self._state_dim = int(info["state_dim"])
+        self._action_dim = int(info["action_dim"])
+        self._bimanual = bool(bimanual)
+        self._camera_roles = set(camera_roles) if camera_roles is not None else {"top", "left", "right"}
+        self._camera_frame_callback = camera_frame_callback
+        self._timed_camera_frame_callback = timed_camera_frame_callback
+        self._last_seq = -1
+
+        hold = np.asarray(info.get("hold_action") or np.zeros(self._state_dim), dtype=np.float32).reshape(-1)
+        if hold.size < self._state_dim:
+            hold = np.pad(hold, (0, self._state_dim - hold.size))
+        self._initial_joints = self._expand_joints(hold[: self._state_dim])
+        self._last_joints = self._initial_joints.copy()
+        self._robot_handle = _SimRobotHandle(len(self._initial_joints))
+
+    def _expand_joints(self, raw_state: np.ndarray) -> np.ndarray:
+        vec = np.asarray(raw_state, dtype=np.float32).reshape(-1)
+        if self._bimanual and vec.size == 7:
+            return np.r_[vec, _SIM_PARKED_RIGHT_ARM].astype(np.float32, copy=False)
+        return vec.astype(np.float32, copy=True)
+
+    @staticmethod
+    def _is_host_stopped(exc: BaseException) -> bool:
+        msg = str(exc).lower()
+        return "host stopped" in msg or "closed the connection" in msg or "wire client is closed" in msg
+
+    def robot(self) -> _SimRobotHandle:
+        return self._robot_handle
+
+    def initial_joint_positions(self) -> np.ndarray:
+        """Initial joint vector from connect-time `info` without starting the simulator clock."""
+        return self._initial_joints.copy()
+
+    def align_tick(self, fraction: float = 0.5) -> float:
+        """Align the loop's send grid to `fraction` of a simulator tick (starts the host clock)."""
+        try:
+            return float(self._robot.wait_mid_tick(fraction))
+        except (self._wire_error_cls, ConnectionError) as exc:
+            if self._is_host_stopped(exc):
+                raise KeyboardInterrupt("simulator host stopped") from None
+            raise
+
+    def get_obs(self) -> Dict[str, Any]:
+        if self._is_finished is not None and self._is_finished():
+            raise KeyboardInterrupt("simulator host finished")
+        try:
+            raw_obs = self._robot.get_observation()
+        except (self._wire_error_cls, ConnectionError) as exc:
+            if self._is_host_stopped(exc):
+                raise KeyboardInterrupt("simulator host stopped") from None
+            raise
+
+        now = time.monotonic()
+        q_raw = np.array([raw_obs[f"state.{i}"] for i in range(self._state_dim)], dtype=np.float32)
+        self._last_joints = self._expand_joints(q_raw)
+        out: Dict[str, Any] = {"joint_positions": self._last_joints.copy()}
+
+        seq = int(raw_obs.get("observation.seq", -1))
+        t_tick = raw_obs.get("observation.t_tick")
+        is_new_seq = seq != self._last_seq
+        self._last_seq = seq
+
+        for role, candidates in _SIM_CAMERA_ROLE_ALIASES.items():
+            rig_key = _SIM_ROLE_TO_RIG_KEY[role]
+            for key in candidates:
+                if key in raw_obs:
+                    frame = raw_obs[key]
+                    out[rig_key] = frame
+                    if is_new_seq and role in self._camera_roles:
+                        if self._camera_frame_callback is not None:
+                            self._camera_frame_callback(role, frame, now)
+                        if self._timed_camera_frame_callback is not None:
+                            self._timed_camera_frame_callback(role, frame, now, t_tick)
+                    break
+        return out
+
+    def get_robot_state(self) -> Dict[str, Any]:
+        return {"joint_positions": self._last_joints.copy()}
+
+    def step_command_only(self, command: np.ndarray, wait: bool = False, reset: bool = False) -> None:
+        del wait, reset
+        if self._is_finished is not None and self._is_finished():
+            raise KeyboardInterrupt("simulator host finished")
+        target = np.asarray(command, dtype=np.float32).reshape(-1)[: self._action_dim]
+        try:
+            self._robot.send_action(target)
+        except (self._wire_error_cls, ConnectionError) as exc:
+            if self._is_host_stopped(exc):
+                raise KeyboardInterrupt("simulator host stopped") from None
+            raise
+
+    def close(self) -> None:
+        if self._robot.is_connected:
+            self._robot.disconnect()
+
+
 def _build_env(
     args: Args,
     *,
@@ -808,6 +959,18 @@ def _build_env(
             control_hz=getattr(args, "control_hz", None),
             max_steps=getattr(args, "max_steps", None),
         )
+
+    sim_socket = _sim_socket_path()
+    if sim_socket is not None:
+        print(f"[sim] Connecting to Orchestral simulator host at {sim_socket}", flush=True)
+        sim_env = OrchestralSimRobotEnv(
+            sim_socket,
+            bimanual=bimanual,
+            camera_roles=camera_roles,
+            camera_frame_callback=camera_frame_callback,
+            timed_camera_frame_callback=timed_camera_frame_callback,
+        )
+        return sim_env, left_cfg, right_cfg, bimanual
 
     cam_server_cfg = ((left_cfg.get("eval") or {}).get("camera_server") or {})
     use_server = bool(cam_server_cfg.get("enabled", False))

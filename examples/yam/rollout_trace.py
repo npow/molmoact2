@@ -1,13 +1,16 @@
 """The control trace a rollout writes into its Rerun recording, one row per tick."""
 import logging
-from queue import Full, Queue
+from queue import Empty, Full, Queue
 import threading
 import time
 
+import cv2
+import numpy as np
 import rerun as rr
 
 logger = logging.getLogger(__name__)
 MAX_PENDING_EVENTS = 256
+MAX_PENDING_CAMERA_FRAMES = 64
 
 # Where the time goes from a request to the robot executing its result, in milliseconds.
 # Per prediction, once its chunk is back, whatever the control loop then does with it:
@@ -44,8 +47,11 @@ class RolloutTrace:
         self.start_time = start_time
         self._submit_lock = threading.Lock()
         self._pending = Queue(maxsize=MAX_PENDING_EVENTS)
+        self._camera_pending = Queue(maxsize=MAX_PENDING_CAMERA_FRAMES)
+        self._wakeup = threading.Event()
         self._stopped = False
         self._dropped = 0
+        self._dropped_frames = 0
         self._plan_path = f"/robot/planned_{active_arm_side}"
         names = [f"{arm} joint {joint}" if joint < 7 else f"{arm} aperture"
                  for arm in ("left", "right") for joint in range(1, 8)]
@@ -67,18 +73,74 @@ class RolloutTrace:
                 self._pending.put_nowait((elapsed, write, args))
             except Full:
                 self._dropped += 1
+                return
+        self._wakeup.set()
+
+    def camera_frame(self, model_camera, image, captured_at, frame_counts=None, count_lock=None):
+        """Enqueue a camera frame for background C++ JPEG encoding and serialized Rerun logging."""
+        elapsed = max(0.0, captured_at - self.start_time)
+        with self._submit_lock:
+            if self._stopped:
+                return False
+            try:
+                self._camera_pending.put_nowait((elapsed, model_camera, image, frame_counts, count_lock))
+            except Full:
+                self._dropped_frames += 1
+                return True
+        self._wakeup.set()
+        return True
+
+    def _write_camera_frame(self, elapsed, model_camera, image, frame_counts, count_lock):
+        bgr = cv2.cvtColor(np.ascontiguousarray(image), cv2.COLOR_RGB2BGR)
+        ok, jpg = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        if not ok:
+            return
+        self.recording.set_time("elapsed", duration=elapsed)
+        self.recording.log(
+            f"/cameras/{model_camera}",
+            rr.EncodedImage(contents=jpg.tobytes(), media_type="image/jpeg"),
+        )
+        if frame_counts is not None and count_lock is not None:
+            with count_lock:
+                frame_counts[model_camera] += 1
 
     def _write(self):
+        stop_requested = False
         while True:
-            event = self._pending.get()
-            if event is None:
+            self._wakeup.wait(timeout=0.05)
+            self._wakeup.clear()
+            progressed = False
+            while True:
+                try:
+                    event = self._pending.get_nowait()
+                except Empty:
+                    break
+                progressed = True
+                if event is None:
+                    stop_requested = True
+                    continue
+                elapsed, write, args = event
+                try:
+                    self.recording.set_time("elapsed", duration=elapsed)
+                    write(*args)
+                except Exception:
+                    logger.exception("Could not write rollout trace sample")
+            while True:
+                try:
+                    cam_item = self._camera_pending.get_nowait()
+                except Empty:
+                    break
+                progressed = True
+                try:
+                    self._write_camera_frame(*cam_item)
+                except Exception:
+                    logger.exception("Could not write rollout camera frame")
+                # Prioritize control-trace events between JPEG encodes so telemetry never waits behind a burst.
+                if not stop_requested and not self._pending.empty():
+                    self._wakeup.set()
+                    break
+            if stop_requested and not progressed and self._pending.empty() and self._camera_pending.empty():
                 return
-            elapsed, write, args = event
-            try:
-                self.recording.set_time("elapsed", duration=elapsed)
-                write(*args)
-            except Exception:
-                logger.exception("Could not write rollout trace sample")
 
     def prediction(self, prediction_id, response, chunk, session, elapsed, *, prepare_chunk=None):
         sizes = getattr(session, "payload_sizes", None)
@@ -140,6 +202,9 @@ class RolloutTrace:
                 return
             self._stopped = True
         self._pending.put(None)
+        self._wakeup.set()
         self._writer.join()
         if self._dropped:
             logger.warning("Dropped %d rollout trace samples because the writer was behind", self._dropped)
+        if self._dropped_frames:
+            logger.warning("Dropped %d Rerun camera frames because the writer was behind", self._dropped_frames)

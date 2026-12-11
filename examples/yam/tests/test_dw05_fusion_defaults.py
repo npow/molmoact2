@@ -26,6 +26,9 @@ def test_only_dw05_fuses_by_default_and_committed_actions_always_splice():
 
 def test_dw05_holds_the_gripper_against_premature_opening():
     assert managed_rollout.HOLD_GRIPPER_ROWS["dw05"] == 4
+    assert managed_rollout.HOLD_GRIPPER_ROWS["dexmal"] == 4
+    assert managed_rollout.HOLD_GRIPPER_ROWS["praxis1"] == 3
+    assert "declared" not in managed_rollout.HOLD_GRIPPER_ROWS
 
 
 @pytest.mark.parametrize("family, requested, expected", [
@@ -106,16 +109,17 @@ def test_dw05_holesaw_deployment_defaults_to_crossfade_and_opts_in_to_committed(
         return saved
 
     default_settings = run_cli([])
-    assert default_settings["committed_actions"] is False
-    assert default_settings["chunk_fusion"] == "crossfade"
-    assert default_settings["fusion_rows"] == 3
-    assert default_settings["prefetch_lead_steps"] == 4
+    assert default_settings["committed_actions"] is True
+    assert default_settings["chunk_fusion"] == "splice"
+    assert default_settings["fusion_rows"] == 4
+    assert default_settings["prefetch_lead_steps"] == 3
     assert default_settings["plan_rows"] == 12
 
-    committed_settings = run_cli(["--committed-actions"])
-    assert committed_settings["committed_actions"] is True
-    assert committed_settings["chunk_fusion"] == "splice"
-    assert committed_settings["prefetch_lead_steps"] == 3
+    fallback_settings = run_cli(["--no-committed-actions"])
+    assert fallback_settings["committed_actions"] is False
+    assert fallback_settings["chunk_fusion"] == "crossfade"
+    assert fallback_settings["fusion_rows"] == 3
+    assert fallback_settings["prefetch_lead_steps"] == 4
 
 
 def test_dw05_state_gripper_overdrive_squeezes_grasped_widths_without_early_slam_or_open_push():
@@ -125,7 +129,11 @@ def test_dw05_state_gripper_overdrive_squeezes_grasped_widths_without_early_slam
     assert command_gripper_aperture(0.24, "dw05") == pytest.approx(0.0)
     assert command_gripper_aperture(0.37, "dw05") == pytest.approx(0.0)
     assert command_gripper_aperture(0.48, "dw05") == pytest.approx(0.0)
+    assert command_gripper_aperture(0.48, "other", target_kind="stalled_aperture") == pytest.approx(0.0)
     assert command_gripper_aperture(0.55, "dw05") == pytest.approx(0.31, abs=1e-6)
+    assert command_gripper_aperture(0.48, "dw05", target_kind="command") == pytest.approx(0.48)
+    # Dexmal dm05 trained on leader action commands (q50 = 0.0), not follower qpos, so it passes through untouched.
+    assert command_gripper_aperture(0.48, "dexmal") == pytest.approx(0.48)
     # Pre-grasp descent >= 0.62 stays exact so the jaws straddle incoming cylinders instead of slamming shut early.
     grid = np.linspace(0.0, 1.0, 201, dtype=np.float32)
     mapped = command_gripper_aperture(grid, "dw05")

@@ -112,3 +112,32 @@ def test_other_models_still_send_the_rows_exactly_as_committed():
     checked_chunk(worker, {}, np.zeros(7, np.float32), "go", episode_start=False, model_label="Rho",
                   committed_actions=committed)
     assert np.array_equal(worker.received, committed)
+
+
+@pytest.mark.parametrize("family", ["gr00t", "molmoact2"])
+def test_lead_2_plan_8_isolates_next_committed_prefix_from_seam_ramp_and_chops_stale_tail_close(family):
+    from rollout_loop import checked_chunk
+
+    # Simulate a 16-row chunk with a 2-row committed prefix, a 0.30 rad C0 seam step at row 2,
+    # open gripper across rows 0..7, and a premature 600-733 ms dead-reckoned close in rows 8..11.
+    prefix = np.array([
+        [0.00, 2.20, 1.40, -0.30, -0.60, -1.00, 0.95],
+        [0.00, 2.22, 1.42, -0.30, -0.60, -1.00, 0.95],
+    ], dtype=np.float32)
+    raw = np.tile(np.array([0.00, 2.52, 1.42, -0.30, -0.60, -1.00, 0.95], dtype=np.float32), (16, 1))
+    raw[:2] = prefix
+    raw[8:12, 6] = [0.48, 0.13, 0.05, 0.01]  # premature tail close in rows 8..11
+
+    session = SimpleNamespace(
+        predict=lambda **_kw: SimpleNamespace(actions=raw.copy()),
+        grant=SimpleNamespace(io_spec=SimpleNamespace(cameras={"top": (4, 4)})),
+    )
+    chunk, _ = checked_chunk(
+        session, {}, prefix[0], "go", episode_start=False,
+        action_shape=(16, 7), model_label=family, max_plan_rows=8, committed_actions=prefix,
+    )
+    assert chunk.shape == (8, 7)
+    # Premature tail close in rows 8..11 is completely dropped:
+    assert np.all(chunk[:, 6] >= 0.95)
+    # Seam ramp finishes over rows 2..5, leaving rows 6..7 (next 2-row committed prefix) exact:
+    np.testing.assert_allclose(chunk[6:8, :6], raw[6:8, :6], atol=1e-6)
