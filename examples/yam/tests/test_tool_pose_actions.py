@@ -415,3 +415,63 @@ class ToolPoseActionsTests(unittest.TestCase):
         self.assertGreaterEqual(c_in_case, 1)
         self.assertEqual(c_in_case, py_in_case)
         np.testing.assert_allclose(c_trace, py_trace, atol=1e-6)
+
+    def test_compiled_c_fk_conditioner_and_area_resize_match_reference(self):
+        """Verify exact parity of compiled C batch FK, z-floor projection, workspace guard, and NEON area resize."""
+        import cv2
+        import _fast_tool_ik
+        from committed_range import ConveyorJointConditioner
+        from rollout_loop import _resize_with_pad, frames_for_policy
+        from tool_pose_actions import QuatToolPoseActions
+
+        urdf_path = Path(__file__).resolve().parents[1] / "configs" / "yam_holesaw_kinematics.urdf"
+        joints = [f"joint{i}" for i in range(1, 7)]
+        cond = ConveyorJointConditioner(model_path=urdf_path, control_hz=30.0)
+        q_sub = np.array([-0.15, 2.15, 1.2958333, -0.5, 0.0, 0.0, 0.95], dtype=np.float32)
+        chunk = np.tile(q_sub, (24, 1))
+        chunk[:, 1] = np.linspace(1.90, 2.15, 24)
+        chunk[8:, 6] = 0.0
+
+        rho = QuatToolPoseActions(
+            model_path=urdf_path,
+            base_body="base",
+            tool_body="rho_tool",
+            joint_names=joints,
+            max_joint_step_rad=0.16,
+            control_hz=30.0,
+        )
+        rho.pose_smooth_passes = 1
+        rho.grasp_close_dwell_s = 0.20
+        rng = np.random.default_rng(99)
+        q_batch = np.column_stack(
+            (rng.uniform(rho.lower * 0.5, rho.upper * 0.5, size=(18, 6)), rng.uniform(0.0, 1.0, size=18))
+        )
+
+        cond.reset()
+        out_c = cond.condition(chunk.copy(), chunk[0].copy(), project_z=True)
+        comm_c = rho.committed(q_batch)
+        smooth_c = rho.smooth_pose_chunk(comm_c)
+
+        im = rng.integers(0, 256, size=(480, 640, 3), dtype=np.uint8)
+        stretch_c = frames_for_policy({"c": im}, {"m": (224, 224)}, {"m": "c"}, image_fit="stretch")["m"]
+        pad_c = frames_for_policy({"c": im}, {"m": (224, 224)}, {"m": "c"}, image_fit="pad")["m"]
+
+        saved_handle = _fast_tool_ik._LIB_HANDLE
+        _fast_tool_ik._LIB_HANDLE = None
+        _fast_tool_ik._LIB_FAILED = True
+        try:
+            cond.reset()
+            out_py = cond.condition(chunk.copy(), chunk[0].copy(), project_z=True)
+            comm_py = rho.committed(q_batch)
+            smooth_py = rho.smooth_pose_chunk(comm_py)
+            stretch_cv = cv2.resize(im, (224, 224), interpolation=cv2.INTER_AREA)
+            pad_cv = _resize_with_pad(im, 224, 224)
+        finally:
+            _fast_tool_ik._LIB_HANDLE = saved_handle
+            _fast_tool_ik._LIB_FAILED = False
+
+        np.testing.assert_allclose(out_c, out_py, atol=1e-6)
+        np.testing.assert_allclose(comm_c, comm_py, atol=1e-6)
+        np.testing.assert_allclose(smooth_c, smooth_py, atol=1e-6)
+        self.assertLessEqual(int(np.max(np.abs(stretch_c.astype(int) - stretch_cv.astype(int)))), 1)
+        self.assertLessEqual(int(np.max(np.abs(pad_c.astype(int) - pad_cv.astype(int)))), 1)

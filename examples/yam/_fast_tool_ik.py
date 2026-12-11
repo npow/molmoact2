@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -22,10 +23,17 @@ import numpy as np
 _BUILD_LOCK = threading.Lock()
 _LIB_HANDLE = None
 _LIB_FAILED = False
+_RESIZE_TAB_CACHE: dict[tuple[int, int, int, int], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+_RESIZE_TLS = threading.local()
 
 _C_SOURCE = r"""
 #include <math.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <string.h>
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 #include <mujoco/mujoco.h>
 
 typedef struct {
@@ -625,6 +633,257 @@ int solve_pose_chunk_c(
     }
     return solved;
 }
+
+void eval_poses_batch_c(
+    uintptr_t model_addr,
+    uintptr_t data_addr,
+    const IkParams* p,
+    int n_rows,
+    const double* joints_in,
+    double* out_pos,
+    double* out_rot
+) {
+    const mjModel* m = (const mjModel*)model_addr;
+    mjData* d = (mjData*)data_addr;
+    for (int i = 0; i < n_rows; ++i) {
+        eval_pose(m, d, p, joints_in + 6 * i, out_pos + 3 * i, out_rot + 9 * i);
+    }
+}
+
+void mats_to_quats_wxyz_batch_c(
+    int n_rows,
+    const double* mats_in,
+    int canonical_hemisphere,
+    double* quats_out
+) {
+    for (int i = 0; i < n_rows; ++i) {
+        mjtNum mat[9];
+        mjtNum q[4];
+        const double* src = mats_in + 9 * i;
+        for (int k = 0; k < 9; ++k) mat[k] = src[k];
+        mju_mat2Quat(q, mat);
+        if (canonical_hemisphere && q[0] < 0.0) {
+            q[0] = -q[0];
+            q[1] = -q[1];
+            q[2] = -q[2];
+            q[3] = -q[3];
+        }
+        double* dst = quats_out + 4 * i;
+        dst[0] = q[0];
+        dst[1] = q[1];
+        dst[2] = q[2];
+        dst[3] = q[3];
+    }
+}
+
+void project_z_floor_batch_c(
+    uintptr_t model_addr,
+    uintptr_t data_addr,
+    const IkParams* p,
+    int n_rows,
+    const double* q_in_batch,
+    const double* target_pos_batch,
+    const double* target_rot_batch,
+    double* q_out_batch,
+    double* pos_out_batch,
+    double* rot_out_batch
+) {
+    const mjModel* m = (const mjModel*)model_addr;
+    mjData* d = (mjData*)data_addr;
+    int nv = m->nv;
+    mjtNum jacp_stack[192];
+    mjtNum jacr_stack[192];
+    mjtNum* jacp = (nv <= 64) ? jacp_stack : (mjtNum*)mju_malloc(sizeof(mjtNum) * 3 * nv);
+    mjtNum* jacr = (nv <= 64) ? jacr_stack : (mjtNum*)mju_malloc(sizeof(mjtNum) * 3 * nv);
+
+    const double w2[6] = {1.0, 1.0, 4.0, 0.0144, 0.0144, 0.0144};
+
+    for (int row = 0; row < n_rows; ++row) {
+        const double* q_in = q_in_batch + 6 * row;
+        const double* target_pos = target_pos_batch + 3 * row;
+        const double* target_rot = target_rot_batch + 9 * row;
+        double q[6];
+        memcpy(q, q_in, sizeof(double) * 6);
+
+        for (int iter = 0; iter < 3; ++iter) {
+            double pos[3], rot[9];
+            eval_pose(m, d, p, q, pos, rot);
+            double dx = pos[0] - target_pos[0];
+            double dy = pos[1] - target_pos[1];
+            if (fabs(pos[2] - target_pos[2]) <= 5e-4 && hypot(dx, dy) < 1e-3) {
+                break;
+            }
+            double jp[18], jr[18];
+            eval_jacobian(m, d, p, q, 1, jacp, jacr, jp, jr);
+
+            mjtNum r_diff[9];
+            for (int r = 0; r < 3; ++r) {
+                for (int c = 0; c < 3; ++c) {
+                    r_diff[r * 3 + c] = target_rot[r * 3 + 0] * rot[c * 3 + 0]
+                                      + target_rot[r * 3 + 1] * rot[c * 3 + 1]
+                                      + target_rot[r * 3 + 2] * rot[c * 3 + 2];
+                }
+            }
+            mjtNum quat[4], vec[3];
+            mju_mat2Quat(quat, r_diff);
+            if (quat[0] < 0.0) {
+                quat[0] = -quat[0];
+                quat[1] = -quat[1];
+                quat[2] = -quat[2];
+                quat[3] = -quat[3];
+            }
+            mju_quat2Vel(vec, quat, 1.0);
+
+            double err[6] = {
+                target_pos[0] - pos[0],
+                target_pos[1] - pos[1],
+                target_pos[2] - pos[2],
+                vec[0],
+                vec[1],
+                vec[2]
+            };
+            double jac[36];
+            memcpy(jac, jp, sizeof(double) * 18);
+            memcpy(jac + 18, jr, sizeof(double) * 18);
+
+            double lhs[36];
+            double neg_rhs[6];
+            for (int c = 0; c < 6; ++c) {
+                double g = 0.0;
+                for (int r = 0; r < 6; ++r) {
+                    g += jac[r * 6 + c] * w2[r] * err[r];
+                }
+                neg_rhs[c] = -g;
+                for (int c2 = 0; c2 < 6; ++c2) {
+                    double s = (c == c2) ? 2e-3 : 0.0;
+                    for (int r = 0; r < 6; ++r) {
+                        s += jac[r * 6 + c] * w2[r] * jac[r * 6 + c2];
+                    }
+                    lhs[c * 6 + c2] = s;
+                }
+            }
+            double dq[6];
+            if (!solve_linear_kxk(6, lhs, neg_rhs, dq)) {
+                break;
+            }
+            for (int j = 0; j < 6; ++j) {
+                double step = dq[j];
+                if (step < -0.15) step = -0.15;
+                if (step > 0.15) step = 0.15;
+                double nj = q[j] + step;
+                if (nj < p->global_lower[j]) nj = p->global_lower[j];
+                if (nj > p->global_upper[j]) nj = p->global_upper[j];
+                q[j] = nj;
+            }
+        }
+
+        memcpy(q_out_batch + 6 * row, q, sizeof(double) * 6);
+        eval_pose(m, d, p, q, pos_out_batch + 3 * row, rot_out_batch + 9 * row);
+    }
+
+    if (nv > 64) {
+        mju_free(jacp);
+        mju_free(jacr);
+    }
+}
+
+void resize_area_q8x14_4tap_rgb_c(
+    const uint8_t* __restrict__ src,
+    int src_w,
+    int src_stride,
+    uint8_t* __restrict__ dst,
+    int dst_stride,
+    int out_h,
+    int out_w,
+    const int* __restrict__ y0_tab,
+    const uint8_t* __restrict__ yw_tab,   /* (out_h, 4) sum=256 */
+    const int* __restrict__ x0_tab,
+    const uint16_t* __restrict__ xw_tab,  /* (out_w, 4) sum=16384 */
+    uint16_t* __restrict__ row_buf        /* (src_w + 8) * 3 */
+) {
+    const int row_elems = src_w * 3;
+    row_buf[row_elems + 0] = 0;
+    row_buf[row_elems + 1] = 0;
+    row_buf[row_elems + 2] = 0;
+    for (int dy = 0; dy < out_h; ++dy) {
+        const int y0 = y0_tab[dy];
+        const uint8_t wy0 = yw_tab[dy * 4 + 0];
+        const uint8_t wy1 = yw_tab[dy * 4 + 1];
+        const uint8_t wy2 = yw_tab[dy * 4 + 2];
+        const uint8_t wy3 = yw_tab[dy * 4 + 3];
+        const uint8_t* r0 = src + (size_t)(y0 + 0) * src_stride;
+        const uint8_t* r1 = src + (size_t)(y0 + 1) * src_stride;
+        const uint8_t* r2 = src + (size_t)(y0 + 2) * src_stride;
+        const uint8_t* r3 = src + (size_t)(y0 + 3) * src_stride;
+        int c = 0;
+#ifdef __ARM_NEON
+        const uint8x8_t vwy0 = vdup_n_u8(wy0);
+        const uint8x8_t vwy1 = vdup_n_u8(wy1);
+        const uint8x8_t vwy2 = vdup_n_u8(wy2);
+        const uint8x8_t vwy3 = vdup_n_u8(wy3);
+        for (; c <= row_elems - 16; c += 16) {
+            uint8x16_t a0 = vld1q_u8(r0 + c);
+            uint8x16_t a1 = vld1q_u8(r1 + c);
+            uint8x16_t a2 = vld1q_u8(r2 + c);
+            uint8x16_t a3 = vld1q_u8(r3 + c);
+            uint16x8_t lo = vmull_u8(vget_low_u8(a0), vwy0);
+            uint16x8_t hi = vmull_u8(vget_high_u8(a0), vwy0);
+            lo = vmlal_u8(lo, vget_low_u8(a1), vwy1);
+            hi = vmlal_u8(hi, vget_high_u8(a1), vwy1);
+            lo = vmlal_u8(lo, vget_low_u8(a2), vwy2);
+            hi = vmlal_u8(hi, vget_high_u8(a2), vwy2);
+            lo = vmlal_u8(lo, vget_low_u8(a3), vwy3);
+            hi = vmlal_u8(hi, vget_high_u8(a3), vwy3);
+            vst1q_u16(row_buf + c, lo);
+            vst1q_u16(row_buf + c + 8, hi);
+        }
+#endif
+        for (; c < row_elems; ++c) {
+            row_buf[c] = (uint16_t)wy0 * r0[c] + (uint16_t)wy1 * r1[c]
+                       + (uint16_t)wy2 * r2[c] + (uint16_t)wy3 * r3[c];
+        }
+        uint8_t* drow = dst + (size_t)dy * dst_stride;
+        int dx = 0;
+#ifdef __ARM_NEON
+        for (; dx <= out_w - 2; dx += 2) {
+            const uint16_t* pA = row_buf + x0_tab[dx + 0] * 3;
+            const uint16_t* pB = row_buf + x0_tab[dx + 1] * 3;
+            const uint16_t* wA = xw_tab + (dx + 0) * 4;
+            const uint16_t* wB = xw_tab + (dx + 1) * 4;
+            uint32x4_t accA = vmull_n_u16(vld1_u16(pA + 0), wA[0]);
+            accA = vmlal_n_u16(accA, vld1_u16(pA + 3), wA[1]);
+            accA = vmlal_n_u16(accA, vld1_u16(pA + 6), wA[2]);
+            accA = vmlal_n_u16(accA, vld1_u16(pA + 9), wA[3]);
+            uint32x4_t accB = vmull_n_u16(vld1_u16(pB + 0), wB[0]);
+            accB = vmlal_n_u16(accB, vld1_u16(pB + 3), wB[1]);
+            accB = vmlal_n_u16(accB, vld1_u16(pB + 6), wB[2]);
+            accB = vmlal_n_u16(accB, vld1_u16(pB + 9), wB[3]);
+            uint16x8_t u16 = vcombine_u16(vmovn_u32(vrshrq_n_u32(accA, 22)),
+                                          vmovn_u32(vrshrq_n_u32(accB, 22)));
+            uint8x8_t u8 = vqmovn_u16(u16);
+            drow[(dx + 0) * 3 + 0] = vget_lane_u8(u8, 0);
+            drow[(dx + 0) * 3 + 1] = vget_lane_u8(u8, 1);
+            drow[(dx + 0) * 3 + 2] = vget_lane_u8(u8, 2);
+            drow[(dx + 1) * 3 + 0] = vget_lane_u8(u8, 4);
+            drow[(dx + 1) * 3 + 1] = vget_lane_u8(u8, 5);
+            drow[(dx + 1) * 3 + 2] = vget_lane_u8(u8, 6);
+        }
+#endif
+        for (; dx < out_w; ++dx) {
+            const uint16_t* p = row_buf + x0_tab[dx] * 3;
+            const uint32_t wx0 = xw_tab[dx * 4 + 0];
+            const uint32_t wx1 = xw_tab[dx * 4 + 1];
+            const uint32_t wx2 = xw_tab[dx * 4 + 2];
+            const uint32_t wx3 = xw_tab[dx * 4 + 3];
+            uint32_t cr = wx0 * p[0] + wx1 * p[3] + wx2 * p[6] + wx3 * p[9];
+            uint32_t cg = wx0 * p[1] + wx1 * p[4] + wx2 * p[7] + wx3 * p[10];
+            uint32_t cb = wx0 * p[2] + wx1 * p[5] + wx2 * p[8] + wx3 * p[11];
+            drow[dx * 3 + 0] = (uint8_t)((cr + (1u << 21)) >> 22);
+            drow[dx * 3 + 1] = (uint8_t)((cg + (1u << 21)) >> 22);
+            drow[dx * 3 + 2] = (uint8_t)((cb + (1u << 21)) >> 22);
+        }
+    }
+}
 """
 
 
@@ -684,49 +943,339 @@ def load_fast_ik_lib():
                     src_path = Path(src_file.name)
                 tmp_so = cache_dir / f"fast_tool_ik_{key}.{os.getpid()}.so"
                 try:
-                    subprocess.run(
-                        [
-                            "gcc",
-                            "-O3",
-                            "-shared",
-                            "-fPIC",
-                            f"-I{inc_dir}",
-                            str(src_path),
-                            str(libs[0]),
-                            f"-Wl,-rpath,{mj_dir}",
-                            "-lm",
-                            "-o",
-                            str(tmp_so),
-                        ],
-                        check=True,
+                    base_cmd = [
+                        "gcc",
+                        "-O3",
+                        "-shared",
+                        "-fPIC",
+                        f"-I{inc_dir}",
+                        str(src_path),
+                        str(libs[0]),
+                        f"-Wl,-rpath,{mj_dir}",
+                        "-lm",
+                        "-o",
+                        str(tmp_so),
+                    ]
+                    res = subprocess.run(
+                        [*base_cmd[:2], "-march=native", *base_cmd[2:]],
                         capture_output=True,
                         text=True,
                     )
+                    if res.returncode != 0:
+                        subprocess.run(base_cmd, check=True, capture_output=True, text=True)
                     tmp_so.replace(so_path)
                 finally:
                     src_path.unlink(missing_ok=True)
                     tmp_so.unlink(missing_ok=True)
 
             lib = ctypes.CDLL(str(so_path))
+            f64_arr = np.ctypeslib.ndpointer(dtype=np.float64, flags="C_CONTIGUOUS")
             fn = lib.solve_pose_chunk_c
             fn.argtypes = [
                 ctypes.c_void_p,
                 ctypes.c_void_p,
                 ctypes.POINTER(_IkParams),
                 ctypes.c_int,
-                np.ctypeslib.ndpointer(dtype=np.float64, flags="C_CONTIGUOUS"),
-                np.ctypeslib.ndpointer(dtype=np.float64, flags="C_CONTIGUOUS"),
-                np.ctypeslib.ndpointer(dtype=np.float64, flags="C_CONTIGUOUS"),
+                f64_arr,
+                f64_arr,
+                f64_arr,
                 ctypes.c_int,
-                np.ctypeslib.ndpointer(dtype=np.float64, flags="C_CONTIGUOUS"),
+                f64_arr,
                 ctypes.POINTER(ctypes.c_int),
             ]
             fn.restype = ctypes.c_int
+
+            fk_fn = lib.eval_poses_batch_c
+            fk_fn.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.POINTER(_IkParams),
+                ctypes.c_int,
+                f64_arr,
+                f64_arr,
+                f64_arr,
+            ]
+            fk_fn.restype = None
+
+            q_fn = lib.mats_to_quats_wxyz_batch_c
+            q_fn.argtypes = [ctypes.c_int, f64_arr, ctypes.c_int, f64_arr]
+            q_fn.restype = None
+
+            pz_fn = lib.project_z_floor_batch_c
+            pz_fn.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.POINTER(_IkParams),
+                ctypes.c_int,
+                f64_arr,
+                f64_arr,
+                f64_arr,
+                f64_arr,
+                f64_arr,
+                f64_arr,
+            ]
+            pz_fn.restype = None
+
+            rsz_fn = lib.resize_area_q8x14_4tap_rgb_c
+            rsz_fn.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+            ]
+            rsz_fn.restype = None
+
             _LIB_HANDLE = lib
             return _LIB_HANDLE
         except Exception:
             _LIB_FAILED = True
             return None
+
+
+def _build_ik_params(adapter) -> _IkParams:
+    """Build or reuse cached ``_IkParams`` for a ``ToolPoseActions`` or ``ConveyorJointConditioner``."""
+    sig = (
+        int(adapter.base),
+        int(adapter.tool),
+        float(getattr(adapter, "max_step", 0.15)),
+        float(getattr(adapter, "first_row_max_step_rad", None) or -1.0),
+        float(getattr(adapter, "position_tolerance", 0.002)),
+        float(getattr(adapter, "rotation_tolerance", 0.02)),
+        float(getattr(adapter, "accept_norm", 1.0)),
+        float(getattr(adapter, "sub_stop_accept_norm", None) or -1.0),
+        float(getattr(adapter, "step_regularization", 0.0)),
+        float(adapter.lower[0]),
+        float(adapter.upper[0]),
+        float(adapter.lower[1]),
+        float(adapter.upper[1]),
+    )
+    cached = getattr(adapter, "_fast_ik_params_cache", None)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+
+    params = _IkParams()
+    params.base_id = int(adapter.base)
+    params.tool_id = int(adapter.tool)
+    for j in range(6):
+        params.qpos_adr[j] = int(adapter.qpos[j])
+        params.dof_adr[j] = int(adapter.dof[j])
+        params.global_lower[j] = float(adapter.lower[j])
+        params.global_upper[j] = float(adapter.upper[j])
+    params.max_step = float(getattr(adapter, "max_step", 0.15))
+    first_step = getattr(adapter, "first_row_max_step_rad", None)
+    params.first_row_max_step = float(first_step) if first_step is not None else -1.0
+    params.position_tolerance = float(getattr(adapter, "position_tolerance", 0.002))
+    params.rotation_tolerance = float(getattr(adapter, "rotation_tolerance", 0.02))
+    params.accept_norm = float(getattr(adapter, "accept_norm", 1.0))
+    sub_norm = getattr(adapter, "sub_stop_accept_norm", None)
+    params.sub_stop_accept_norm = float(sub_norm) if sub_norm is not None else -1.0
+    params.gimbal_cos_threshold = float(getattr(adapter, "gimbal_cos_threshold", 0.94))
+    params.gimbal_lever_threshold = float(getattr(adapter, "gimbal_lever_threshold", 0.068))
+    params.gimbal_stiffness_m = float(getattr(adapter, "gimbal_stiffness_m", 0.0))
+    params.gimbal_pitch_floor = float(getattr(adapter, "gimbal_pitch_floor", -0.06))
+    params.step_regularization = float(getattr(adapter, "step_regularization", 0.0))
+
+    mount = getattr(adapter, "working_mount", None)
+    if mount is not None:
+        params.has_working_mount = 1
+        m_arr = np.asarray(mount, dtype=np.float64)
+        for k in range(3):
+            params.working_mount[k] = float(m_arr[k])
+    else:
+        params.has_working_mount = 0
+
+    frame_rot_fn = getattr(adapter, "_frame_rotation", None)
+    frame_rot = frame_rot_fn() if callable(frame_rot_fn) else None
+    if frame_rot is not None:
+        params.has_frame_transform = 1
+        fr = np.asarray(frame_rot, dtype=np.float64).reshape(9)
+        for k in range(9):
+            params.frame_rotation[k] = float(fr[k])
+        ft = np.asarray(getattr(adapter, "_base_translation", np.zeros(3)), dtype=np.float64)
+        for k in range(3):
+            params.frame_translation[k] = float(ft[k])
+    else:
+        params.has_frame_transform = 0
+
+    adapter._fast_ik_params_cache = (sig, params)
+    return params
+
+
+def eval_poses_batch_fast(adapter, data, joints_batch: np.ndarray):
+    """Evaluate forward kinematics ``(pos_Nx3, rot_Nx3x3)`` for ``(N, 6)`` joint rows in C."""
+    lib = load_fast_ik_lib()
+    if lib is None:
+        return None
+    q_c = np.ascontiguousarray(joints_batch, dtype=np.float64)
+    n_rows = len(q_c)
+    out_pos = np.empty((n_rows, 3), dtype=np.float64)
+    out_rot = np.empty((n_rows, 9), dtype=np.float64)
+    params = _build_ik_params(adapter)
+    lib.eval_poses_batch_c(
+        int(adapter.model._address),
+        int(data._address),
+        ctypes.byref(params),
+        n_rows,
+        q_c,
+        out_pos,
+        out_rot,
+    )
+    return out_pos, out_rot.reshape(n_rows, 3, 3)
+
+
+def mats_to_quats_wxyz_fast(mats: np.ndarray, *, canonical_hemisphere: bool = True):
+    """Convert ``(N, 3, 3)`` rotation matrices to ``(N, 4)`` ``[w, x, y, z]`` quaternions via ``mju_mat2Quat``."""
+    lib = load_fast_ik_lib()
+    if lib is None:
+        return None
+    n_rows = len(mats)
+    m_c = np.ascontiguousarray(mats, dtype=np.float64).reshape(n_rows, 9)
+    q_out = np.empty((n_rows, 4), dtype=np.float64)
+    lib.mats_to_quats_wxyz_batch_c(n_rows, m_c, 1 if canonical_hemisphere else 0, q_out)
+    return q_out
+
+
+def project_z_floor_batch_fast(
+    cond,
+    data,
+    q6_batch: np.ndarray,
+    target_pos_batch: np.ndarray,
+    target_rot_batch: np.ndarray,
+):
+    """Run ``ConveyorJointConditioner._project_z_floor`` + updated FK for ``K`` rows in one C call."""
+    lib = load_fast_ik_lib()
+    if lib is None:
+        return None
+    n_rows = len(q6_batch)
+    q_in = np.ascontiguousarray(q6_batch, dtype=np.float64).reshape(n_rows, 6)
+    t_pos = np.ascontiguousarray(target_pos_batch, dtype=np.float64).reshape(n_rows, 3)
+    t_rot = np.ascontiguousarray(target_rot_batch, dtype=np.float64).reshape(n_rows, 9)
+    q_out = np.empty((n_rows, 6), dtype=np.float64)
+    pos_out = np.empty((n_rows, 3), dtype=np.float64)
+    rot_out = np.empty((n_rows, 9), dtype=np.float64)
+    params = _build_ik_params(cond)
+    lib.project_z_floor_batch_c(
+        int(cond.model._address),
+        int(data._address),
+        ctypes.byref(params),
+        n_rows,
+        q_in,
+        t_pos,
+        t_rot,
+        q_out,
+        pos_out,
+        rot_out,
+    )
+    return q_out, pos_out, rot_out.reshape(n_rows, 3, 3)
+
+
+def _build_4tap_tab(src_len: int, dst_len: int, scale_sum: int, dtype):
+    scale = src_len / dst_len
+    inv_scale = 1.0 / scale
+    i0_list = []
+    w_list = []
+    for d in range(dst_len):
+        fsx1 = d * scale
+        fsx2 = fsx1 + scale
+        sx1 = math.ceil(fsx1)
+        sx2 = math.floor(fsx2)
+        taps = []
+        if sx1 > fsx1:
+            taps.append((max(0, sx1 - 1), (sx1 - fsx1) * inv_scale))
+        for sx in range(sx1, sx2):
+            taps.append((min(src_len - 1, sx), inv_scale))
+        if fsx2 - sx2 > 1e-3:
+            taps.append((min(src_len - 1, sx2), min(fsx2 - sx2, 1.0) * inv_scale))
+        base = min(taps[0][0], max(0, src_len - 4))
+        wf = [0.0, 0.0, 0.0, 0.0]
+        for idx, wt in taps:
+            wf[idx - base] += wt
+        s = sum(wf)
+        wq = [int(round(w / s * scale_sum)) for w in wf]
+        mx = max(range(4), key=lambda k: wq[k])
+        wq[mx] += scale_sum - sum(wq)
+        i0_list.append(base)
+        w_list.append(wq)
+    return np.ascontiguousarray(i0_list, dtype=np.int32), np.ascontiguousarray(w_list, dtype=dtype)
+
+
+def fast_area_resize_rgb(
+    image: np.ndarray,
+    out_w: int,
+    out_h: int,
+    *,
+    dst: np.ndarray | None = None,
+    dst_x0: int = 0,
+    dst_y0: int = 0,
+) -> np.ndarray | None:
+    """Fast NEON/C separable ``INTER_AREA`` RGB downscaler for non-integer ratios ``1 < scale <= 3``.
+
+    Returns ``dst`` (or a new ``(out_h, out_w, 3)`` array), or ``None`` when OpenCV's integer/upscale
+    path should handle the geometry instead.
+    """
+    src_h, src_w = image.shape[:2]
+    if (
+        image.ndim != 3
+        or image.shape[2] != 3
+        or image.dtype != np.uint8
+        or out_w <= 0
+        or out_h <= 0
+        or src_w < 4
+        or src_h < 4
+        or src_w < out_w
+        or src_h < out_h
+        or (src_w == out_w and src_h == out_h)
+        or (src_w % out_w == 0 and src_h % out_h == 0)
+        or src_w > 3 * out_w
+        or src_h > 3 * out_h
+    ):
+        return None
+    lib = load_fast_ik_lib()
+    if lib is None:
+        return None
+    if not image.flags["C_CONTIGUOUS"] and image.strides[1] != 3 or image.strides[2] != 1:
+        image = np.ascontiguousarray(image)
+
+    key = (src_h, src_w, out_h, out_w)
+    tabs = _RESIZE_TAB_CACHE.get(key)
+    if tabs is None:
+        y0, yw = _build_4tap_tab(src_h, out_h, 256, np.uint8)
+        x0, xw = _build_4tap_tab(src_w, out_w, 16384, np.uint16)
+        tabs = (y0, yw, x0, xw)
+        _RESIZE_TAB_CACHE[key] = tabs
+    y0, yw, x0, xw = tabs
+
+    need_elems = (src_w + 8) * 3
+    rbuf = getattr(_RESIZE_TLS, "row_buf", None)
+    if rbuf is None or len(rbuf) < need_elems:
+        rbuf = np.zeros(max(need_elems, 4096 * 3), dtype=np.uint16)
+        _RESIZE_TLS.row_buf = rbuf
+
+    out = np.empty((out_h, out_w, 3), dtype=np.uint8) if dst is None else dst
+    dst_ptr = out.ctypes.data + dst_y0 * out.strides[0] + dst_x0 * 3
+    lib.resize_area_q8x14_4tap_rgb_c(
+        image.ctypes.data,
+        src_w,
+        int(image.strides[0]),
+        dst_ptr,
+        int(out.strides[0]),
+        out_h,
+        out_w,
+        y0.ctypes.data,
+        yw.ctypes.data,
+        x0.ctypes.data,
+        xw.ctypes.data,
+        rbuf.ctypes.data,
+    )
+    return out
 
 
 def solve_pose_sequence_fast(
@@ -750,51 +1299,7 @@ def solve_pose_sequence_fast(
     pos_c = np.ascontiguousarray(target_positions, dtype=np.float64).reshape(n_rows, 3)
     rot_c = np.ascontiguousarray(target_rotations, dtype=np.float64).reshape(n_rows, 9)
     out_q = np.empty((n_rows, 6), dtype=np.float64)
-
-    params = _IkParams()
-    params.base_id = int(adapter.base)
-    params.tool_id = int(adapter.tool)
-    for j in range(6):
-        params.qpos_adr[j] = int(adapter.qpos[j])
-        params.dof_adr[j] = int(adapter.dof[j])
-        params.global_lower[j] = float(adapter.lower[j])
-        params.global_upper[j] = float(adapter.upper[j])
-    params.max_step = float(adapter.max_step)
-    params.first_row_max_step = (
-        float(adapter.first_row_max_step_rad) if adapter.first_row_max_step_rad is not None else -1.0
-    )
-    params.position_tolerance = float(adapter.position_tolerance)
-    params.rotation_tolerance = float(adapter.rotation_tolerance)
-    params.accept_norm = float(adapter.accept_norm)
-    params.sub_stop_accept_norm = (
-        float(adapter.sub_stop_accept_norm) if adapter.sub_stop_accept_norm is not None else -1.0
-    )
-    params.gimbal_cos_threshold = float(adapter.gimbal_cos_threshold)
-    params.gimbal_lever_threshold = float(adapter.gimbal_lever_threshold)
-    params.gimbal_stiffness_m = float(adapter.gimbal_stiffness_m)
-    params.gimbal_pitch_floor = float(adapter.gimbal_pitch_floor)
-    params.step_regularization = float(adapter.step_regularization)
-
-    mount = getattr(adapter, "working_mount", None)
-    if mount is not None:
-        params.has_working_mount = 1
-        m_arr = np.asarray(mount, dtype=np.float64)
-        for k in range(3):
-            params.working_mount[k] = float(m_arr[k])
-    else:
-        params.has_working_mount = 0
-
-    frame_rot = adapter._frame_rotation()
-    if frame_rot is not None:
-        params.has_frame_transform = 1
-        fr = np.asarray(frame_rot, dtype=np.float64).reshape(9)
-        for k in range(9):
-            params.frame_rotation[k] = float(fr[k])
-        ft = np.asarray(getattr(adapter, "_base_translation", np.zeros(3)), dtype=np.float64)
-        for k in range(3):
-            params.frame_translation[k] = float(ft[k])
-    else:
-        params.has_frame_transform = 0
+    params = _build_ik_params(adapter)
 
     cursor = 0
     cur_q = np.ascontiguousarray(initial_joints[:6], dtype=np.float64)

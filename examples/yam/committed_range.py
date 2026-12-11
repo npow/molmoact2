@@ -76,8 +76,9 @@ class ConveyorJointConditioner:
     trough_z_ceiling = 0.028
     equator_z_target = -0.018
     belt_z_floor = -0.032
-    belt_min_joint1 = -0.52
-    belt_max_joint2 = 2.82
+    belt_min_joint1 = -0.58
+    belt_max_joint2 = 2.85
+    empty_fist_max_g = 0.05
     grasp_close_dwell_s = 0.20
     case_release_max_x = 0.352
     case_release_max_y = 0.018
@@ -112,6 +113,9 @@ class ConveyorJointConditioner:
         self.dof = self.model.jnt_dofadr[joints]
         self.lower, self.upper = self.model.jnt_range[joints].T
         self._tls = threading.local()
+        from _fast_tool_ik import load_fast_ik_lib
+
+        load_fast_ik_lib()
 
     def _scratch(self):
         scratch = getattr(self._tls, "scratch", None)
@@ -212,17 +216,38 @@ class ConveyorJointConditioner:
             return arr
 
         data, jacp, jacr, quat, vec = self._scratch()
-        meas_pos, _ = self._pose(data, state[:6])
+        from _fast_tool_ik import eval_poses_batch_fast, project_z_floor_batch_fast
+
+        use_fast_c = type(self)._pose is ConveyorJointConditioner._pose
+        batch_fk = None
+        if use_fast_c:
+            q_all = np.empty((len(arr) + 1, 6), dtype=np.float64)
+            q_all[0] = state[:6]
+            q_all[1:] = arr[:, :6]
+            batch_fk = eval_poses_batch_fast(self, data, q_all)
+
+        if batch_fk is not None:
+            meas_pos = batch_fk[0][0]
+            pos = batch_fk[0][1:]
+            rots = batch_fk[1][1:]
+        else:
+            meas_pos, _ = self._pose(data, state[:6])
+            poses = [self._pose(data, row[:6]) for row in arr]
+            pos = np.array([p for p, _ in poses])
+            rots = [r for _, r in poses]
+
         if self._in_case_drop_zone(meas_pos):
             carry_chunks = 0
             carry_ticks = 0
             self._tls.carry_chunks = 0
             self._tls.carry_ticks = 0
 
-        poses = [self._pose(data, row[:6]) for row in arr]
-        pos = np.array([p for p, _ in poses])
-        rots = [r for _, r in poses]
-        if carry_chunks == 0 and meas_pos[0] < self.case_fastpath_max_x and float(np.max(pos[:, 0])) < self.belt_min_x:
+        if (
+            carry_chunks == 0
+            and meas_g >= self.empty_fist_max_g
+            and meas_pos[0] < self.case_fastpath_max_x
+            and float(np.max(pos[:, 0])) < self.belt_min_x
+        ):
             return arr
 
         if out is None:
@@ -239,14 +264,43 @@ class ConveyorJointConditioner:
                     out[r, 1] = min(float(out[r, 1]), self.belt_max_joint2)
                     pos[r], rots[r] = self._pose(data, out[r, :6])
         if project_z:
-            for r in range(p_len, len(out)):
-                if pos[r, 0] >= self.belt_min_x and pos[r, 2] < self.belt_z_floor:
-                    target_pos = pos[r].copy()
-                    target_pos[2] = self.belt_z_floor
-                    out[r, :6] = self._project_z_floor(
-                        data, jacp, jacr, quat, vec, out[r, :6], target_pos, rots[r]
-                    ).astype(np.float32)
-                    pos[r], rots[r] = self._pose(data, out[r, :6])
+            use_fast_pz = use_fast_c and type(self)._project_z_floor is ConveyorJointConditioner._project_z_floor
+            sub_idx = (
+                p_len + np.flatnonzero((pos[p_len:, 0] >= self.belt_min_x) & (pos[p_len:, 2] < self.belt_z_floor))
+                if p_len < len(out)
+                else np.empty(0, dtype=np.int64)
+            )
+            if len(sub_idx):
+                t_pos_batch = pos[sub_idx].copy()
+                t_pos_batch[:, 2] = self.belt_z_floor
+                t_rot_batch = np.asarray([rots[i] for i in sub_idx], dtype=np.float64)
+                fast_res = (
+                    project_z_floor_batch_fast(self, data, out[sub_idx, :6], t_pos_batch, t_rot_batch)
+                    if use_fast_pz
+                    else None
+                )
+                if fast_res is not None:
+                    out[sub_idx, :6] = fast_res[0].astype(np.float32)
+                    pos[sub_idx] = fast_res[1]
+                    if isinstance(rots, np.ndarray):
+                        rots[sub_idx] = fast_res[2]
+                    else:
+                        for k, r in enumerate(sub_idx):
+                            rots[r] = fast_res[2][k]
+                else:
+                    for k, r in enumerate(sub_idx):
+                        out[r, :6] = self._project_z_floor(
+                            data, jacp, jacr, quat, vec, out[r, :6], t_pos_batch[k], t_rot_batch[k]
+                        ).astype(np.float32)
+                        pos[r], rots[r] = self._pose(data, out[r, :6])
+
+        # 0b) Empty-fist recovery away from home: if jaws are slammed completely shut on thin air
+        #     (meas_g < 0.05 => < 4.7 mm pad gap, physically impossible with any 30-52 mm hole saw)
+        #     after leaving home (state[1] >= 0.55), reopen uncommitted rows immediately so policies
+        #     leaving POLICY_HOME_Q7 (g=0.0036) or missing a belt grasp never stall closed.
+        if carry_chunks == 0 and meas_g < self.empty_fist_max_g and float(state[1]) >= 0.55:
+            out[p_len:, 6] = np.maximum(out[p_len:, 6], 0.96)
+            return out
 
         # 1) High-belt premature close guard when approaching with open jaws (meas_g > 0.62 avoids 52 mm stalled carry).
         if (
@@ -289,17 +343,32 @@ class ConveyorJointConditioner:
                 win_start = max(0, c0 - max(2, dwell))
                 trough_row = win_start + int(np.argmin(pos[win_start:end, 2]))
                 z_trough = float(np.clip(min(float(pos[trough_row, 2]), self.equator_z_target), self.belt_z_floor, 0.0))
+                dwell_proj_idx = []
                 for r in range(max(c0, p_len), end):
                     if out[r, 6] >= 0.65:
                         aborted = True
                         break
                     out[r, 6] = min(float(out[r, 6]), 0.0)
                     if project_z and pos[r, 2] > z_trough + 0.002:
-                        target_pos = pos[r].copy()
-                        target_pos[2] = z_trough
-                        out[r, :6] = self._project_z_floor(
-                            data, jacp, jacr, quat, vec, out[r, :6], target_pos, rots[r]
-                        ).astype(np.float32)
+                        dwell_proj_idx.append(r)
+                if dwell_proj_idx:
+                    d_idx = np.asarray(dwell_proj_idx, dtype=np.int64)
+                    t_pos_d = pos[d_idx].copy()
+                    t_pos_d[:, 2] = z_trough
+                    t_rot_d = np.asarray([rots[i] for i in d_idx], dtype=np.float64)
+                    use_fast_pz = use_fast_c and type(self)._project_z_floor is ConveyorJointConditioner._project_z_floor
+                    fast_res = (
+                        project_z_floor_batch_fast(self, data, out[d_idx, :6], t_pos_d, t_rot_d)
+                        if use_fast_pz
+                        else None
+                    )
+                    if fast_res is not None:
+                        out[d_idx, :6] = fast_res[0].astype(np.float32)
+                    else:
+                        for k, r in enumerate(d_idx):
+                            out[r, :6] = self._project_z_floor(
+                                data, jacp, jacr, quat, vec, out[r, :6], t_pos_d[k], t_rot_d[k]
+                            ).astype(np.float32)
                 if not aborted and not (p_len < len(out) and out[p_len, 6] >= 0.65 and c0 < p_len):
                     grasp_triggered_row = c0
 

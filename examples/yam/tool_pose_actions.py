@@ -101,6 +101,9 @@ class ToolPoseActions:
         self._quat = np.empty(4)
         self._vec = np.empty(3)
         self._tls = threading.local()
+        from _fast_tool_ik import load_fast_ik_lib
+
+        load_fast_ik_lib()
         grasp_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "grasp_site")
         tip_l = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "tip_left")
         tip_r = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "tip_right")
@@ -173,6 +176,30 @@ class ToolPoseActions:
             return np.r_[position, quaternion, 1.0 - state[6]].astype(np.float32)
         return np.concatenate((position, self._rotvec(rotation), state[6:])).astype(np.float32)
 
+    def _poses_batch(self, joint_targets):
+        """Evaluate ``(positions_Nx3, rotations_Nx3x3, grippers_N)`` for ``(N, 7)`` joint states."""
+        targets = np.asarray(joint_targets, dtype=np.float64)
+        if targets.ndim != 2 or targets.shape[1] != 7 or not np.isfinite(targets).all():
+            checked = np.stack([self._checked_state(t) for t in joint_targets])
+        elif np.any((targets[:, 6] < 0.0) | (targets[:, 6] > 1.0)):
+            raise ValueError("Robot state must have six finite joint angles and a normalized gripper")
+        else:
+            checked = targets
+
+        data = self._scratch_data()
+        if type(self)._pose is ToolPoseActions._pose and type(self)._frame_rotation is ToolPoseActions._frame_rotation:
+            from _fast_tool_ik import eval_poses_batch_fast
+
+            fast_fk = eval_poses_batch_fast(self, data, checked[:, :6])
+            if fast_fk is not None:
+                return fast_fk[0], fast_fk[1], checked[:, 6]
+
+        pos_out = np.empty((len(checked), 3), dtype=np.float64)
+        rot_out = np.empty((len(checked), 3, 3), dtype=np.float64)
+        for i, row in enumerate(checked):
+            pos_out[i], rot_out[i] = self._pose(data, row[:6])
+        return pos_out, rot_out, checked[:, 6]
+
     def committed(self, joint_targets, *, matrix_policy=True):
         """Encode the exact queued joint commands as absolute pose rows in the worker's own layout.
 
@@ -180,16 +207,20 @@ class ToolPoseActions:
         ``matrix_policy=False`` they are the rows ``actions`` reads: position, the first two rotation-matrix
         rows and the gripper (width 10).
         """
-        data = self._scratch_data()
-        rows = []
-        for target in joint_targets:
-            target = self._checked_state(target)
-            position, rotation = self._pose(data, target[:6])
-            if matrix_policy:
-                rows.append(np.r_[position, rotation.ravel(), 1.0 - target[6]])
-            else:
-                rows.append(np.r_[position, rotation[:2].ravel(), target[6]])
-        return np.asarray(rows, dtype=np.float32)
+        if len(joint_targets) == 0:
+            return np.empty((0, 13 if matrix_policy else 10), dtype=np.float32)
+        pos, rots, grippers = self._poses_batch(joint_targets)
+        if matrix_policy:
+            out = np.empty((len(pos), 13), dtype=np.float32)
+            out[:, :3] = pos
+            out[:, 3:12] = rots.reshape(len(pos), 9)
+            out[:, 12] = 1.0 - grippers
+            return out
+        out = np.empty((len(pos), 10), dtype=np.float32)
+        out[:, :3] = pos
+        out[:, 3:9] = rots[:, :2, :].reshape(len(pos), 6)
+        out[:, 9] = grippers
+        return out
 
     def _frame_rotation(self):
         """Rotation from the base frame to the policy frame; None when they coincide."""
@@ -434,11 +465,18 @@ class ToolPoseActions:
             norms = np.linalg.norm(arr[:, 3:7], axis=1)
             if np.any(np.abs(norms - 1.0) > 0.1):
                 return None
+            q_unit = arr[:, 3:7] / norms[:, None]
+            qx, qy, qz, qw = q_unit[:, 0], q_unit[:, 1], q_unit[:, 2], q_unit[:, 3]
             mats = np.empty((len(arr), 3, 3), dtype=np.float64)
-            buf = np.empty(9, dtype=np.float64)
-            for i, row in enumerate(arr):
-                self._mj.mju_quat2Mat(buf, np.r_[row[6], row[3:6]] / norms[i])
-                mats[i] = buf.reshape(3, 3)
+            mats[:, 0, 0] = 1.0 - 2.0 * (qy * qy + qz * qz)
+            mats[:, 0, 1] = 2.0 * (qx * qy - qw * qz)
+            mats[:, 0, 2] = 2.0 * (qx * qz + qw * qy)
+            mats[:, 1, 0] = 2.0 * (qx * qy + qw * qz)
+            mats[:, 1, 1] = 1.0 - 2.0 * (qx * qx + qz * qz)
+            mats[:, 1, 2] = 2.0 * (qy * qz - qw * qx)
+            mats[:, 2, 0] = 2.0 * (qx * qz - qw * qy)
+            mats[:, 2, 1] = 2.0 * (qy * qz + qw * qx)
+            mats[:, 2, 2] = 1.0 - 2.0 * (qx * qx + qy * qy)
             return arr[:, :3].copy(), mats, arr[:, 7].copy()
         return None
 
@@ -453,13 +491,22 @@ class ToolPoseActions:
             out[:, 3:9] = mats[:, :2, :].reshape(len(out), 6)
             out[:, 9] = g_open
         elif width == 8:
-            wxyz = np.empty(4, dtype=np.float64)
-            for i in range(len(out)):
-                self._mj.mju_mat2Quat(wxyz, mats[i].ravel())
-                xyzw = np.array([wxyz[1], wxyz[2], wxyz[3], wxyz[0]], dtype=np.float64)
-                if float(xyzw @ template_arr[i, 3:7]) < 0.0:
-                    xyzw = -xyzw
-                out[i, 3:7] = xyzw
+            from _fast_tool_ik import mats_to_quats_wxyz_fast
+
+            wxyz_batch = mats_to_quats_wxyz_fast(mats, canonical_hemisphere=False)
+            if wxyz_batch is not None:
+                xyzw = wxyz_batch[:, [1, 2, 3, 0]]
+                flip = np.sum(xyzw * template_arr[:, 3:7], axis=1) < 0.0
+                xyzw[flip] = -xyzw[flip]
+                out[:, 3:7] = xyzw
+            else:
+                wxyz = np.empty(4, dtype=np.float64)
+                for i in range(len(out)):
+                    self._mj.mju_mat2Quat(wxyz, mats[i].ravel())
+                    xyzw = np.array([wxyz[1], wxyz[2], wxyz[3], wxyz[0]], dtype=np.float64)
+                    if float(xyzw @ template_arr[i, 3:7]) < 0.0:
+                        xyzw = -xyzw
+                    out[i, 3:7] = xyzw
             out[:, 7] = g_open
         return out
 
@@ -647,6 +694,19 @@ class QuatToolPoseActions(ToolPoseActions):
         These are what the arm will run, so the worker conditions on the executed plan rather than on its own
         earlier rows, which differ from it by the IK residual (under 2 mm and 0.02 rad, usually far less).
         """
+        if len(joint_targets) == 0:
+            return np.empty((0, 8), dtype=np.float32)
+        from _fast_tool_ik import mats_to_quats_wxyz_fast
+
+        pos, rots, grippers = self._poses_batch(joint_targets)
+        wxyz = mats_to_quats_wxyz_fast(rots, canonical_hemisphere=True)
+        if wxyz is not None:
+            out = np.empty((len(pos), 8), dtype=np.float32)
+            out[:, :3] = pos
+            out[:, 3:6] = wxyz[:, 1:4]
+            out[:, 6] = wxyz[:, 0]
+            out[:, 7] = grippers
+            return out
         return np.stack([self.state(target) for target in joint_targets])
 
     def actions(self, rows, joint_state, *, matrix_policy=False, from_measured=True):

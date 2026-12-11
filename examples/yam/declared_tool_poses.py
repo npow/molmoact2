@@ -32,6 +32,11 @@ _TOOL_BODY = "declared_tool"
 def _quaternions(rotations):
     """Rotation matrices ``(N, 3, 3)`` to unit quaternions ``(N, 4)`` as ``w, x, y, z`` with ``w >= 0``."""
     r = np.asarray(rotations, dtype=np.float64)
+    from _fast_tool_ik import mats_to_quats_wxyz_fast
+
+    fast_q = mats_to_quats_wxyz_fast(r, canonical_hemisphere=True)
+    if fast_q is not None:
+        return fast_q
     trace = np.trace(r, axis1=1, axis2=2)
     # The largest of 1 + trace and 1 + 2 R_ii - trace picks the numerically stable branch (Shepperd).
     candidates = np.stack([1 + trace, *(1 + 2 * r[:, i, i] - trace for i in range(3))], axis=1)
@@ -198,11 +203,13 @@ def tool_kinematics(frame, *, descriptions, joint_names, max_joint_step_rad, fir
 
 def guard_forward_workspace(canonical, bounds, *, forward_sign=-1.0):
     """Project out-of-sector / behind-column canonical ``(N, 10)`` tool poses into a cell's safe sector."""
-    if not bounds:
+    if not bounds or len(canonical) == 0:
         return canonical
     out = canonical.copy()
-    pos = out[:, :3].copy()
-    rots = decode_rotations(out[:, 3:9], "matrix_rows")
+    pos = out[:, :3]
+    x = pos[:, 0]
+    y = pos[:, 1]
+    z = pos[:, 2]
     max_z = bounds.get("max_z")
     ramp = bounds.get("min_x_ramp")  # ((z0, x0), (z1, x1))
     azimuth = bounds.get("azimuth_bounds")  # (theta_min, theta_max)
@@ -210,36 +217,47 @@ def guard_forward_workspace(canonical, bounds, *, forward_sign=-1.0):
     heading_slack = float(bounds.get("heading_slack_rad", 0.30))
     sign = float(bounds.get("forward_z_sign", forward_sign))
 
-    for i in range(len(out)):
-        x, y, z = pos[i]
-        if max_z is not None and z > max_z:
-            z = float(max_z)
-        if ramp is not None:
-            (z0, x0), (z1, x1) = ramp
-            alpha = min(1.0, max(0.0, (z - z0) / max(z1 - z0, 1e-6)))
-            x = max(x, x0 + alpha * (x1 - x0))
-        if azimuth is not None:
-            theta_min, theta_max = azimuth
-            r_xy = math.hypot(x, y)
-            if r_xy > min_r:
-                theta = math.atan2(y, x)
-                theta_c = min(max(theta, theta_min), theta_max)
-                if abs(theta_c - theta) > 1e-6:
-                    x = r_xy * math.cos(theta_c)
-                    y = r_xy * math.sin(theta_c)
-            fwd_x, fwd_y = sign * rots[i, 0, 2], sign * rots[i, 1, 2]
-            fwd_h = math.hypot(fwd_x, fwd_y)
-            if fwd_h > 0.25:
-                psi = math.atan2(fwd_y, fwd_x)
-                psi_c = min(max(psi, theta_min - heading_slack), theta_max + heading_slack)
-                dtheta = (psi_c - psi) * min(1.0, (fwd_h - 0.25) / 0.25)
-                if abs(dtheta) > 1e-6:
-                    c, s = math.cos(dtheta), math.sin(dtheta)
-                    rots[i] = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]) @ rots[i]
-        pos[i] = (x, y, z)
-
-    out[:, :3] = pos
-    out[:, 3:9] = encode_rotations(rots, "matrix_rows")
+    if max_z is not None:
+        np.minimum(z, float(max_z), out=z)
+    if ramp is not None:
+        (z0, x0), (z1, x1) = ramp
+        alpha = np.clip((z - z0) / max(z1 - z0, 1e-6), 0.0, 1.0)
+        np.maximum(x, x0 + alpha * (x1 - x0), out=x)
+    if azimuth is not None:
+        theta_min, theta_max = float(azimuth[0]), float(azimuth[1])
+        r_xy = np.hypot(x, y)
+        far = r_xy > min_r
+        if np.any(far):
+            theta = np.arctan2(y[far], x[far])
+            theta_c = np.clip(theta, theta_min, theta_max)
+            changed = np.abs(theta_c - theta) > 1e-6
+            if np.any(changed):
+                far_idx = np.flatnonzero(far)[changed]
+                tc = theta_c[changed]
+                rc = r_xy[far_idx]
+                x[far_idx] = rc * np.cos(tc)
+                y[far_idx] = rc * np.sin(tc)
+        rots = decode_rotations(out[:, 3:9], "matrix_rows")
+        fwd_x = sign * rots[:, 0, 2]
+        fwd_y = sign * rots[:, 1, 2]
+        fwd_h = np.hypot(fwd_x, fwd_y)
+        horiz = fwd_h > 0.25
+        if np.any(horiz):
+            psi = np.arctan2(fwd_y[horiz], fwd_x[horiz])
+            psi_c = np.clip(psi, theta_min - heading_slack, theta_max + heading_slack)
+            dtheta = (psi_c - psi) * np.minimum(1.0, (fwd_h[horiz] - 0.25) / 0.25)
+            rot_changed = np.abs(dtheta) > 1e-6
+            if np.any(rot_changed):
+                h_idx = np.flatnonzero(horiz)[rot_changed]
+                dt = dtheta[rot_changed]
+                c = np.cos(dt)
+                s = np.sin(dt)
+                r_sub = rots[h_idx]
+                r0_new = c[:, None] * r_sub[:, 0, :] - s[:, None] * r_sub[:, 1, :]
+                r1_new = s[:, None] * r_sub[:, 0, :] + c[:, None] * r_sub[:, 1, :]
+                rots[h_idx, 0, :] = r0_new
+                rots[h_idx, 1, :] = r1_new
+                out[:, 3:9] = encode_rotations(rots, "matrix_rows")
     return out
 
 
@@ -389,6 +407,10 @@ class DeclaredToolPoses:
 
     def _poses(self, joint_states):
         """Tool positions and rotations of joint states ``(N, 7)``, from this rig's kinematics."""
+        poses_batch = getattr(self.kinematics, "_poses_batch", None)
+        if callable(poses_batch):
+            pos, rots, _ = poses_batch(joint_states)
+            return pos, rots
         rows = self.kinematics.committed(joint_states, matrix_policy=False)  # position, rotation rows 0-1, gripper
         return rows[:, :3].astype(np.float64), decode_rotations(rows[:, 3:9], "matrix_rows")
 

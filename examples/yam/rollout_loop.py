@@ -36,6 +36,9 @@ _REAL_SLEEP = time.sleep
 _RERUN_CAMERA_LOCK = threading.Lock()
 
 
+from _fast_tool_ik import fast_area_resize_rgb
+
+
 def _resize_with_pad(image, width, height):
     """Aspect-preserving letterbox resize centered on a zero RGB canvas (matches LeRobot/Rho resize_with_padding)."""
     src_h, src_w = image.shape[:2]
@@ -44,14 +47,22 @@ def _resize_with_pad(image, width, height):
     scale = min(width / src_w, height / src_h)
     nw = max(1, int(round(src_w * scale)))
     nh = max(1, int(round(src_h * scale)))
-    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
-    resized = cv2.resize(image, (nw, nh), interpolation=interp)
     if (nh, nw) == (height, width):
-        return np.ascontiguousarray(resized)
+        if scale < 1.0:
+            fast = fast_area_resize_rgb(image, nw, nh)
+            if fast is not None:
+                return fast
+        interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+        return np.ascontiguousarray(cv2.resize(image, (nw, nh), interpolation=interp))
     canvas = np.zeros((height, width, 3), dtype=np.uint8)
     y0 = (height - nh) // 2
     x0 = (width - nw) // 2
-    canvas[y0:y0 + nh, x0:x0 + nw] = resized
+    if scale < 1.0:
+        fast = fast_area_resize_rgb(image, nw, nh, dst=canvas, dst_x0=x0, dst_y0=y0)
+        if fast is not None:
+            return canvas
+    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+    canvas[y0:y0 + nh, x0:x0 + nw] = cv2.resize(image, (nw, nh), interpolation=interp)
     return canvas
 
 
@@ -69,7 +80,12 @@ def frames_for_policy(obs, camera_shapes, camera_bindings=CAMERAS, *, image_fit=
         elif image.shape[:2] == (height, width):
             frames[model_camera] = np.ascontiguousarray(image)
         else:
-            frames[model_camera] = cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA)
+            fast = None
+            if image.shape[0] > height and image.shape[1] > width:
+                fast = fast_area_resize_rgb(image, width, height)
+            frames[model_camera] = (
+                fast if fast is not None else cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA)
+            )
     return frames
 
 
