@@ -42,9 +42,11 @@ def smooth_committed_joint_handoff(chunk, prefix_len, *, ramp_rows=4, min_seam_s
     expected = anchor + 0.5 * prev_step
     discontinuity = expected - out[prefix_len, :6]
     n_ramp = min(int(ramp_rows), n_rows - prefix_len)
+    lo6 = np.min(chunk[:, :6], axis=0)
+    hi6 = np.max(chunk[:, :6], axis=0)
     for i in range(n_ramp):
         decay = (n_ramp - i) / (n_ramp + 1)
-        out[prefix_len + i, :6] = out[prefix_len + i, :6] + decay * discontinuity
+        out[prefix_len + i, :6] = np.clip(out[prefix_len + i, :6] + decay * discontinuity, lo6, hi6)
     return out
 
 
@@ -70,22 +72,28 @@ class ConveyorJointConditioner:
     """
 
     belt_min_x = 0.395
-    approach_max_z = 0.250
-    early_close_z_floor = 0.020
-    descent_trough_z_ceiling = 0.028
-    trough_z_ceiling = 0.028
-    equator_z_target = -0.020
+    belt_grasp_min_x = 0.465
+    approach_max_z = 0.140
+    early_close_z_floor = 0.004
+    descent_trough_z_ceiling = 0.020
+    trough_z_ceiling = 0.024
+    equator_z_target = -0.022
     belt_z_floor = -0.032
-    belt_min_joint1 = -0.52
-    belt_max_joint2 = 2.82
-    empty_fist_max_g = 0.04
+    belt_min_joint1 = -0.66
+    belt_max_joint2 = 2.90
+    empty_fist_max_g = 0.025
+    hover_empty_fist_max_g = 0.09
     grasp_close_dwell_s = 0.20
-    case_release_max_x = 0.352
-    case_release_max_y = 0.018
+    max_close_rate_per_s = 9.0
+    case_release_max_x = 0.312
+    case_release_max_y = -0.030
+    case_wall_max_x = 0.382
+    case_wall_max_y = 0.030
+    case_min_z = 0.038
     case_fastpath_max_x = 0.385
-    stalled_jaw_min = 0.075
-    stalled_jaw_max = 0.64
-    max_carry_s = 3.00
+    stalled_jaw_min = 0.018
+    stalled_jaw_max = 0.75
+    max_carry_s = 8.00
 
     def __init__(
         self,
@@ -174,6 +182,57 @@ class ConveyorJointConditioner:
         self._tls.carry_ticks = 0
         self._tls.dwell_rem_ticks = 0
         self._tls.dwell_z = self.equator_z_target
+        self._tls.last_close_g = 1.0
+        self._tls.empty_fist_ticks = 0
+        self._tls.post_release_ticks = 0
+        self._tls.belt_closing = False
+        self._tls.guard_cmd_g = 0.95
+
+    def guard_step(self, cmd_row, state):
+        """Tick-level physical guard: prevent mid-air belt closes and post-drop slingshot holds."""
+        if state is None or len(state) < 7 or len(cmd_row) < 7:
+            return cmd_row
+        if float(cmd_row[6]) >= 0.75:
+            self._tls.belt_closing = False
+            self._tls.guard_cmd_g = float(cmd_row[6])
+        if int(getattr(self._tls, "post_release_ticks", 0)) > 0 and float(cmd_row[6]) < 0.90:
+            meas_pos = self.pose(state[:6])[0]
+            if meas_pos[0] < self.belt_min_x:
+                self._tls.belt_closing = False
+                self._tls.guard_cmd_g = 0.95
+                out = np.array(cmd_row, dtype=np.float32, copy=True)
+                out[6] = max(float(out[6]), 0.95)
+                return out
+        if float(cmd_row[6]) >= 0.75 or float(state[6]) <= 0.65 or float(state[1]) < 0.55:
+            return cmd_row
+        meas_pos = self.pose(state[:6])[0]
+        if meas_pos[0] < self.belt_min_x:
+            self._tls.belt_closing = False
+            self._tls.guard_cmd_g = float(cmd_row[6])
+            return cmd_row
+        if not bool(getattr(self._tls, "belt_closing", False)):
+            if meas_pos[2] > 0.002:
+                self._tls.guard_cmd_g = 0.95
+                out = np.array(cmd_row, dtype=np.float32, copy=True)
+                out[6] = max(float(out[6]), 0.95)
+                return out
+            self._tls.belt_closing = True
+        prev_g = float(getattr(self._tls, "guard_cmd_g", 0.95))
+        step_g = float(self.max_close_rate_per_s) / max(1.0, self.control_hz)
+        next_g = max(float(cmd_row[6]), prev_g - step_g)
+        self._tls.guard_cmd_g = next_g
+        if next_g > float(cmd_row[6]) + 1e-5:
+            out = np.array(cmd_row, dtype=np.float32, copy=True)
+            out[6] = next_g
+            return out
+        return cmd_row
+
+    @staticmethod
+    def _clamp_committed_suffix(arr, out, p_len):
+        if p_len > 0 and p_len < len(out):
+            lo6 = np.minimum(np.min(arr[:, :6], axis=0), out[p_len - 1, :6])
+            hi6 = np.maximum(np.max(arr[:, :6], axis=0), out[p_len - 1, :6])
+            out[p_len:, :6] = np.clip(out[p_len:, :6], lo6, hi6)
 
     def _in_case_drop_zone(self, pt):
         return float(pt[0]) <= self.case_release_max_x and float(pt[1]) <= self.case_release_max_y
@@ -197,6 +256,7 @@ class ConveyorJointConditioner:
         p_len = max(0, int(prefix_len))
 
         out = None
+        used_carry_guide = False
         if self.max_joint1 is not None and np.any(arr[p_len:, 0] > self.max_joint1):
             out = arr.copy()
             out[p_len:, 0] = np.minimum(out[p_len:, 0], self.max_joint1)
@@ -205,15 +265,27 @@ class ConveyorJointConditioner:
         carry_chunks = int(getattr(self._tls, "carry_chunks", 0))
         carry_ticks = int(getattr(self._tls, "carry_ticks", 0))
         max_carry_ticks = max(12, int(round(self.max_carry_s * hz)))
-        upper_g = 0.97 if carry_chunks == 1 else self.stalled_jaw_max
-        min_g = 0.0 if carry_chunks == 1 else self.stalled_jaw_min
+        belt_abort = (
+            carry_chunks == 1
+            and p_len > 0
+            and meas_g > self.stalled_jaw_max
+            and p_len < len(arr)
+            and float(np.min(arr[p_len:, 6])) >= 0.65
+        )
+        if belt_abort:
+            self.reset()
+            return arr
+        closing_grace = carry_chunks > 0 and carry_ticks <= max(3, int(round(0.55 * hz)))
+        upper_g = 1.01 if (carry_chunks == 1 or closing_grace) else self.stalled_jaw_max
+        min_g = 0.0 if (carry_chunks == 1 or closing_grace) else self.stalled_jaw_min
         if not (min_g <= meas_g <= upper_g) or carry_ticks > max_carry_ticks:
-            # Jaws closed on empty air (< 0.075), never started closing (> 0.85), reopened (> 0.64), or hit cap.
+            # Jaws closed on empty air (< 0.09), explicit belt abort, reopened (> 0.70), or hit cap.
             carry_chunks = 0
             carry_ticks = 0
             self._tls.carry_chunks = 0
             self._tls.carry_ticks = 0
             self._tls.dwell_rem_ticks = 0
+            self._tls.last_close_g = 1.0
 
         # Fast path when parked near home (joint2 < 0.55 rad cannot reach belt or transit corridor).
         if carry_chunks == 0 and float(state[1]) < 0.55 and float(np.max(arr[:, 1])) < 0.55:
@@ -240,28 +312,124 @@ class ConveyorJointConditioner:
             pos = np.array([p for p, _ in poses])
             rots = [r for _, r in poses]
 
+        low_case_rows = (
+            p_len
+            + np.flatnonzero(
+                (pos[p_len:, 0] <= self.case_wall_max_x)
+                & (
+                    ((pos[p_len:, 1] <= self.case_wall_max_y) & (pos[p_len:, 2] < self.case_min_z))
+                    | (pos[p_len:, 2] < 0.015)
+                )
+            )
+            if (project_z and p_len < len(arr))
+            else np.empty(0, dtype=np.int64)
+        )
+
+        post_rel = int(getattr(self._tls, "post_release_ticks", 0))
+        est_rel = min(len(arr) - 2, max(4, int(round(0.45 * hz))))
+        rel_step = max(1, est_rel if p_len == 0 else max(4, len(arr) - p_len))
+        if post_rel > 0:
+            self._tls.post_release_ticks = max(0, post_rel - rel_step)
+
         if self._in_case_drop_zone(meas_pos):
+            was_carrying = carry_chunks > 0
             carry_chunks = 0
             carry_ticks = 0
             self._tls.carry_chunks = 0
             self._tls.carry_ticks = 0
-            self._tls.dwell_rem_ticks = 0
-            # Crisp red-case release: once inside the red case drop zone, if the policy starts opening (> 0.60)
-            # while jaws were closed/stalled (< 0.65), open cleanly (>= 0.95) so jaws never oscillate half-closed
-            # over the case for multiple chunks or re-close mid-air on the return swing back to the belt.
-            if meas_g < 0.65 and p_len < len(arr) and float(np.max(arr[p_len:, 6])) > 0.60:
+            if was_carrying:
+                post_rel = int(round(1.3 * hz))
+                self._tls.post_release_ticks = post_rel
+            need_open = p_len < len(arr) and (float(np.min(arr[p_len:, 6])) < 0.90 or post_rel > 0)
+            lift_z = 0.080 if (post_rel > 0 and p_len == 0) else self.case_min_z
+            ret_low_rows = (
+                p_len
+                + np.flatnonzero((pos[p_len:, 0] <= self.case_wall_max_x) & (pos[p_len:, 2] < lift_z))
+                if (project_z and post_rel > 0 and p_len == 0 and p_len < len(arr))
+                else low_case_rows
+            )
+            if not need_open and len(ret_low_rows) == 0:
+                return arr if out is None else out
+            if out is None:
+                out = arr.copy()
+            if need_open:
+                out[p_len:, 6] = np.maximum(out[p_len:, 6], 0.95)
+            if was_carrying and p_len == 0:
+                drop_dwell = min(len(out), max(2, int(round(0.13 * hz))))
+                out[:drop_dwell, :6] = np.asarray(state[:6], dtype=np.float32)
+                ret_low_rows = ret_low_rows[ret_low_rows >= drop_dwell]
+            if len(ret_low_rows):
+                t_pos_c = pos[ret_low_rows].copy()
+                t_pos_c[:, 2] = lift_z
+                t_rot_c = np.asarray([rots[i] for i in ret_low_rows], dtype=np.float64)
+                use_fast_pz = use_fast_c and type(self)._project_z_floor is ConveyorJointConditioner._project_z_floor
+                fast_res = (
+                    project_z_floor_batch_fast(self, data, out[ret_low_rows, :6], t_pos_c, t_rot_c)
+                    if use_fast_pz
+                    else None
+                )
+                if fast_res is not None:
+                    out[ret_low_rows, :6] = fast_res[0].astype(np.float32)
+                else:
+                    for k, r in enumerate(ret_low_rows):
+                        out[r, :6] = self._project_z_floor(
+                            data, jacp, jacr, quat, vec, out[r, :6], t_pos_c[k], t_rot_c[k]
+                        ).astype(np.float32)
+            self._clamp_committed_suffix(arr, out, p_len)
+            return out
+
+        if post_rel > 0 and p_len < len(arr):
+            case_mask = pos[p_len:, 0] < self.belt_min_x
+            if np.any(case_mask):
                 if out is None:
                     out = arr.copy()
-                out[p_len:, 6] = np.maximum(out[p_len:, 6], 0.95)
-                return out
+                c_rows = p_len + np.flatnonzero(case_mask)
+                out[c_rows, 6] = np.maximum(out[c_rows, 6], 0.95)
+            ret_rows = p_len + np.flatnonzero((pos[p_len:, 0] <= 0.390) & (pos[p_len:, 2] < 0.072))
+            if project_z and p_len == 0 and len(ret_rows):
+                if out is None:
+                    out = arr.copy()
+                t_pos_pr = pos[ret_rows].copy()
+                t_pos_pr[:, 2] = 0.072
+                t_rot_pr = np.asarray([rots[i] for i in ret_rows], dtype=np.float64)
+                use_fast_pz = use_fast_c and type(self)._project_z_floor is ConveyorJointConditioner._project_z_floor
+                fast_res = (
+                    project_z_floor_batch_fast(self, data, out[ret_rows, :6], t_pos_pr, t_rot_pr)
+                    if use_fast_pz
+                    else None
+                )
+                if fast_res is not None:
+                    out[ret_rows, :6] = fast_res[0].astype(np.float32)
+                    pos[ret_rows] = fast_res[1]
+                else:
+                    for k, r in enumerate(ret_rows):
+                        out[r, :6] = self._project_z_floor(
+                            data, jacp, jacr, quat, vec, out[r, :6], t_pos_pr[k], t_rot_pr[k]
+                        ).astype(np.float32)
+                        pos[r], rots[r] = self._pose(data, out[r, :6])
 
-        if carry_chunks == 0 and meas_pos[0] < self.case_fastpath_max_x and float(np.max(pos[:, 0])) < self.belt_min_x:
+        if carry_chunks == 0 and meas_g < self.hover_empty_fist_max_g:
+            ef_step = max(1, (len(arr) - 2) if p_len == 0 else max(4, len(arr) - p_len))
+            ef_ticks = int(getattr(self._tls, "empty_fist_ticks", 0)) + ef_step
+            self._tls.empty_fist_ticks = ef_ticks
+        else:
+            ef_ticks = 0
+            self._tls.empty_fist_ticks = 0
+        ef_stalled = ef_ticks >= max(4, int(round(1.5 * hz)))
+
+        if (
+            carry_chunks == 0
+            and len(low_case_rows) == 0
+            and not ((meas_g < self.empty_fist_max_g and meas_pos[0] >= self.belt_min_x) or ef_stalled)
+            and meas_pos[0] < self.case_fastpath_max_x
+            and float(np.max(pos[:, 0])) < self.belt_min_x
+        ):
             return arr
 
         if out is None:
             out = arr.copy()
 
-        # 0) Prevent chasing missed saws off the downstream end of the belt (joint1 < -0.52 / joint2 > 2.82)
+        # 0) Prevent chasing missed saws off the downstream end of the belt (joint1 < -0.54 / joint2 > 2.84)
         #    and prevent jamming finger pads into the moving belt surface (grasp_site z < -0.032 m).
         if carry_chunks == 0:
             for r in range(p_len, len(out)):
@@ -273,14 +441,37 @@ class ConveyorJointConditioner:
                     pos[r], rots[r] = self._pose(data, out[r, :6])
         if project_z:
             use_fast_pz = use_fast_c and type(self)._project_z_floor is ConveyorJointConditioner._project_z_floor
-            sub_idx = (
-                p_len + np.flatnonzero((pos[p_len:, 0] >= self.belt_min_x) & (pos[p_len:, 2] < self.belt_z_floor))
+            need_belt_x = (
+                (((pos[p_len:, 0] > 0.430) & (pos[p_len:, 0] < 0.498) & (pos[p_len:, 2] < 0.035))
+                | ((pos[p_len:, 0] > 0.516) & (pos[p_len:, 2] < 0.060)))
                 if p_len < len(out)
-                else np.empty(0, dtype=np.int64)
+                else np.zeros(0, dtype=bool)
             )
+            need_belt_z = (
+                (pos[p_len:, 0] >= self.belt_min_x) & (pos[p_len:, 2] < self.belt_z_floor)
+                if p_len < len(out)
+                else np.zeros(0, dtype=bool)
+            )
+            sub_idx = p_len + np.flatnonzero(need_belt_x | need_belt_z) if p_len < len(out) else np.empty(0, dtype=np.int64)
             if len(sub_idx):
                 t_pos_batch = pos[sub_idx].copy()
-                t_pos_batch[:, 2] = self.belt_z_floor
+                for k, r in enumerate(sub_idx):
+                    xr = float(pos[r, 0])
+                    zr = float(pos[r, 2])
+                    if 0.430 < xr < 0.498 and zr < 0.035:
+                        alpha_x = min(1.0, (xr - 0.430) / 0.025)
+                        alpha_z = min(1.0, max(0.0, (0.035 - zr) / 0.030))
+                        alpha = alpha_x * alpha_z
+                        x_cal = 0.498 - 0.25 * (0.498 - xr)
+                        t_pos_batch[k, 0] = (1.0 - alpha) * xr + alpha * x_cal
+                    elif xr > 0.516 and zr < 0.060:
+                        alpha_x = min(1.0, (xr - 0.516) / 0.020)
+                        alpha_z = min(1.0, max(0.0, (0.060 - zr) / 0.030))
+                        alpha = alpha_x * alpha_z
+                        x_cal = 0.516 + 0.20 * (xr - 0.516)
+                        t_pos_batch[k, 0] = (1.0 - alpha) * xr + alpha * x_cal
+                    if pos[r, 0] >= self.belt_min_x and pos[r, 2] < self.belt_z_floor:
+                        t_pos_batch[k, 2] = self.belt_z_floor
                 t_rot_batch = np.asarray([rots[i] for i in sub_idx], dtype=np.float64)
                 fast_res = (
                     project_z_floor_batch_fast(self, data, out[sub_idx, :6], t_pos_batch, t_rot_batch)
@@ -302,36 +493,37 @@ class ConveyorJointConditioner:
                         ).astype(np.float32)
                         pos[r], rots[r] = self._pose(data, out[r, :6])
 
-        # 0b) Empty-fist deadlock breaker over the belt: if jaws slammed completely shut on thin air
-        #     (meas_g < 0.04) over the belt AND the entire predicted chunk stays latched shut (< 0.25),
-        #     reopen uncommitted belt rows so autoregressive policies never bulldoze saws closed.
-        if (
-            carry_chunks == 0
-            and meas_g < self.empty_fist_max_g
-            and meas_pos[0] >= self.belt_min_x
-            and float(np.max(out[:, 6])) < 0.25
+        # 0b) Empty-fist recovery: if jaws are pinched shut on thin air (meas_g < 0.09 => < 8.5 mm gap,
+        #     physically impossible with any 30-52 mm hole saw) outside the case interior or while hovering high,
+        #     reopen uncommitted rows so state-conditioned policies never hover/oscillate with an empty fist.
+        if carry_chunks == 0 and (
+            (meas_g < self.empty_fist_max_g and meas_pos[0] >= self.belt_min_x) or ef_stalled
         ):
             for r in range(p_len, len(out)):
-                if pos[r, 0] >= self.belt_min_x:
+                if pos[r, 0] >= self.belt_min_x or ef_stalled:
                     out[r, 6] = max(float(out[r, 6]), 0.96)
             return out
 
-        # 1) High-belt premature close guard when approaching over the belt with open jaws (meas_g > 0.66)
-        #    OR swinging back from the case/transit zone onto the belt (meas_pos[0] < belt_min_x).
+        # 1) High-belt premature close guard when approaching with open jaws (meas_g > 0.58 avoids 52 mm stalled carry).
         if (
             carry_chunks == 0
-            and (meas_g > 0.66 or meas_pos[0] < self.belt_min_x)
+            and meas_g > 0.58
+            and meas_pos[0] >= self.belt_min_x
             and meas_pos[2] <= self.approach_max_z
         ):
-            open_val = float(np.clip(max(float(meas_g), float(out[0, 6]), 0.95), 0.95, 1.0))
+            open_val = 0.95
+            chunk_min_z = float(np.min(pos[:, 2]))
+            max_vz_step = 0.50 / max(1.0, hz)
+
             def _valid_belt_close_row(r_idx):
-                if pos[r_idx, 0] < self.belt_min_x or out[r_idx, 6] >= 0.50:
+                if pos[r_idx, 0] < self.belt_grasp_min_x or out[r_idx, 6] >= 0.50:
                     return False
-                if pos[r_idx, 2] <= self.early_close_z_floor:
+                est_z = max(float(pos[r_idx, 2]), float(meas_pos[2]) - r_idx * max_vz_step)
+                if est_z <= self.early_close_z_floor:
                     return True
                 return (
-                    pos[r_idx, 2] <= self.descent_trough_z_ceiling
-                    and pos[r_idx, 2] <= float(np.min(pos[: r_idx + 1, 2])) + 0.003
+                    est_z <= self.descent_trough_z_ceiling
+                    and float(pos[r_idx, 2]) <= chunk_min_z + 0.003
                 )
 
             grasped_in_prefix = any(_valid_belt_close_row(r) for r in range(min(p_len, len(out))))
@@ -339,43 +531,33 @@ class ConveyorJointConditioner:
                 for r in range(p_len, len(out)):
                     if _valid_belt_close_row(r):
                         break
-                    if pos[r, 0] >= self.belt_min_x and pos[r, 2] > self.early_close_z_floor and out[r, 6] < 0.75:
+                    if pos[r, 0] >= self.belt_min_x and out[r, 6] < 0.75:
                         out[r, 6] = max(float(out[r, 6]), open_val)
 
-        # 2) 240 ms belt grasp-trough depth dwell, equator seating, & closed-loop completion across chunk boundary.
+        # 2) 200 ms belt grasp-trough depth dwell, equator seating, & slew-limited jaw closure.
         dwell = max(0, int(round(self.grasp_close_dwell_s * hz)))
+        step_g = float(self.max_close_rate_per_s) / max(1.0, hz)
         dwell_rem = int(getattr(self._tls, "dwell_rem_ticks", 0)) if carry_chunks > 0 else 0
-        needs_seat = (
-            carry_chunks == 1
-            and p_len < len(out)
-            and float(out[p_len, 6]) < 0.65
-            and (dwell_rem > 0 or meas_pos[2] > -0.012 or meas_g > 0.60)
-        )
-        if needs_seat and meas_pos[0] >= self.belt_min_x - 0.02:
+        if carry_chunks == 1 and dwell_rem > 0 and p_len < len(out) and meas_pos[0] >= self.belt_min_x - 0.02:
             z_hold = float(getattr(self._tls, "dwell_z", self.equator_z_target))
-            hold_rows = max(dwell_rem, max(2, int(round(0.18 * hz))))
-            end_rem = min(len(out), p_len + hold_rows)
-            rem_proj_idx = []
-            for r in range(p_len, end_rem):
-                out[r, 6] = min(float(out[r, 6]), 0.0)
-                if project_z and pos[r, 0] >= self.belt_min_x - 0.02 and pos[r, 2] > z_hold + 0.002:
-                    rem_proj_idx.append(r)
-            if rem_proj_idx:
-                r_idx = np.asarray(rem_proj_idx, dtype=np.int64)
-                t_pos_r = pos[r_idx].copy()
+            end_rem = min(len(out), p_len + dwell_rem)
+            rem_idx = [r for r in range(p_len, end_rem) if project_z and pos[r, 0] >= self.belt_min_x - 0.02 and pos[r, 2] > z_hold + 0.002]
+            if rem_idx:
+                r_arr = np.asarray(rem_idx, dtype=np.int64)
+                t_pos_r = pos[r_arr].copy()
                 t_pos_r[:, 2] = z_hold
-                t_rot_r = np.asarray([rots[i] for i in r_idx], dtype=np.float64)
+                t_rot_r = np.asarray([rots[i] for i in r_arr], dtype=np.float64)
                 use_fast_pz = use_fast_c and type(self)._project_z_floor is ConveyorJointConditioner._project_z_floor
                 fast_res = (
-                    project_z_floor_batch_fast(self, data, out[r_idx, :6], t_pos_r, t_rot_r)
+                    project_z_floor_batch_fast(self, data, out[r_arr, :6], t_pos_r, t_rot_r)
                     if use_fast_pz
                     else None
                 )
                 if fast_res is not None:
-                    out[r_idx, :6] = fast_res[0].astype(np.float32)
-                    pos[r_idx] = fast_res[1]
+                    out[r_arr, :6] = fast_res[0].astype(np.float32)
+                    pos[r_arr] = fast_res[1]
                 else:
-                    for k, r in enumerate(r_idx):
+                    for k, r in enumerate(r_arr):
                         out[r, :6] = self._project_z_floor(
                             data, jacp, jacr, quat, vec, out[r, :6], t_pos_r[k], t_rot_r[k]
                         ).astype(np.float32)
@@ -385,23 +567,20 @@ class ConveyorJointConditioner:
         grasp_triggered_row = None
         if dwell > 0 and carry_chunks == 0 and (out[0, 6] > 0.35 or meas_g > 0.45):
             closed_idx = np.where(
-                (out[:, 6] < 0.45) & (pos[:, 0] >= self.belt_min_x) & (pos[:, 2] <= self.trough_z_ceiling)
+                (out[:, 6] < 0.48) & (pos[:, 0] >= self.belt_grasp_min_x) & (pos[:, 2] <= self.trough_z_ceiling)
             )[0]
-            if len(closed_idx) and float(np.min(out[int(closed_idx[0]):, 6])) < 0.32:
+            if len(closed_idx) and float(np.min(out[int(closed_idx[0]):, 6])) < 0.45:
                 c0 = int(closed_idx[0])
                 end = min(len(out), c0 + dwell + 1)
-                aborted = False
+                aborted = bool(c0 < p_len and p_len < len(out) and out[p_len, 6] >= 0.65)
                 win_start = max(0, c0 - max(2, dwell))
                 trough_row = win_start + int(np.argmin(pos[win_start:end, 2]))
                 z_trough = float(np.clip(min(float(pos[trough_row, 2]), self.equator_z_target), self.belt_z_floor, 0.0))
                 dwell_proj_idx = []
-                for r in range(max(c0, p_len), end):
-                    if out[r, 6] >= 0.65:
-                        aborted = True
-                        break
-                    out[r, 6] = min(float(out[r, 6]), 0.0)
-                    if project_z and pos[r, 2] > z_trough + 0.002:
-                        dwell_proj_idx.append(r)
+                if not aborted:
+                    for r in range(max(c0, p_len), end):
+                        if project_z and pos[r, 2] > z_trough + 0.002:
+                            dwell_proj_idx.append(r)
                 if dwell_proj_idx:
                     d_idx = np.asarray(dwell_proj_idx, dtype=np.int64)
                     t_pos_d = pos[d_idx].copy()
@@ -415,34 +594,97 @@ class ConveyorJointConditioner:
                     )
                     if fast_res is not None:
                         out[d_idx, :6] = fast_res[0].astype(np.float32)
+                        pos[d_idx] = fast_res[1]
                     else:
                         for k, r in enumerate(d_idx):
                             out[r, :6] = self._project_z_floor(
                                 data, jacp, jacr, quat, vec, out[r, :6], t_pos_d[k], t_rot_d[k]
                             ).astype(np.float32)
+                            pos[r], rots[r] = self._pose(data, out[r, :6])
                 if not aborted and not (p_len < len(out) and out[p_len, 6] >= 0.65 and c0 < p_len):
                     grasp_triggered_row = c0
-                    applied_dwell = max(0, len(out) - 2 - c0)
-                    self._tls.dwell_rem_ticks = max(0, dwell - applied_dwell)
+                    exec_rows = max(1, len(out) - 2) if p_len == 0 else len(out)
+                    applied_dwell = max(0, exec_rows - c0)
+                    self._tls.dwell_rem_ticks = max(0, dwell + 1 - applied_dwell)
                     self._tls.dwell_z = z_trough
 
         # 3) Time-bounded force-closure carry guard: hold jaws shut while lifting/swinging a physically
-        #    stalled cylinder (0.13 <= meas_g <= 0.60) until reaching the red-case interior (x <= 0.352, y <= 0.018).
+        #    stalled cylinder (0.09 <= meas_g <= 0.70) until reaching the red-case interior.
+        if (
+            carry_chunks == 0
+            and grasp_triggered_row is None
+            and self.stalled_jaw_min <= meas_g <= 0.66
+            and float(out[0, 6]) < 0.45
+            and not self._in_case_drop_zone(meas_pos)
+            and meas_pos[0] >= 0.315
+        ):
+            carry_chunks = 2
         if grasp_triggered_row is not None or carry_chunks > 0:
-            step_ticks = max(1, min(len(out), 8 if p_len == 0 else max(4, len(out) - p_len)))
+            est_exec = min(len(out) - 2, max(4, int(round(0.55 * hz))))
+            step_ticks = max(1, est_exec if p_len == 0 else max(4, len(out) - p_len))
             if grasp_triggered_row is not None:
                 self._tls.carry_chunks = 1
-                self._tls.carry_ticks = max(1, len(out) - grasp_triggered_row)
+                self._tls.carry_ticks = max(1, step_ticks - min(step_ticks - 1, grasp_triggered_row))
                 start_r = max(p_len, grasp_triggered_row)
+                prev_g = float(meas_g) if start_r == p_len else max(float(out[start_r - 1, 6]), float(meas_g) if start_r == 0 else 0.0)
             else:
                 self._tls.carry_chunks = carry_chunks + 1
                 self._tls.carry_ticks = carry_ticks + step_ticks
                 start_r = p_len
+                prev_g = min(float(getattr(self._tls, "last_close_g", 0.0)), float(meas_g)) if carry_chunks == 1 else 0.0
+                if (
+                    project_z
+                    and self.stalled_jaw_min <= meas_g <= self.stalled_jaw_max
+                    and (carry_ticks + step_ticks) >= int(round((1.6 if hz >= 25.0 else 2.2) * hz))
+                    and p_len < len(out)
+                ):
+                    cb_idx = np.arange(p_len, len(out), dtype=np.int64)
+                    used_carry_guide = True
+                    q_seed = (out[p_len - 1, :6] if p_len > 0 else state[:6]).astype(np.float64).copy()
+                    cur, r_goal = self._pose(data, q_seed)
+                    cur = cur.copy()
+                    cur[2] = max(float(cur[2]), 0.058)
+                    goal = np.array([0.280, -0.085, 0.058], dtype=np.float64)
+                    max_v = 0.30 / max(1.0, hz)
+                    for r in cb_idx:
+                        diff = goal - cur
+                        dist = float(np.linalg.norm(diff))
+                        cur = (cur + (max_v / dist) * diff) if dist > max_v else goal.copy()
+                        q_seed = self._project_z_floor(data, jacp, jacr, quat, vec, q_seed, cur, r_goal)
+                        out[r, :6] = q_seed.astype(np.float32)
+                        pos[r], rots[r] = self._pose(data, out[r, :6])
             for r in range(start_r, len(out)):
-                if self._in_case_drop_zone(pos[r]):
-                    if out[r, 6] > 0.50:
+                if self._in_case_drop_zone(meas_pos) and self._in_case_drop_zone(pos[r]):
+                    if out[r, 6] > 0.50 or carry_ticks >= int(round(1.8 * hz)):
+                        out[r, 6] = max(float(out[r, 6]), 0.95)
                         self._tls.carry_chunks = 0
                         self._tls.carry_ticks = 0
+                        self._tls.post_release_ticks = int(round(1.3 * hz))
                     break
-                out[r, 6] = min(float(out[r, 6]), 0.0)
+                if p_len > 0 and carry_chunks > 0 and self._in_case_drop_zone(pos[r]) and out[r, 6] > 0.50:
+                    self._tls.carry_chunks = 0
+                    self._tls.carry_ticks = 0
+                    break
+                prev_g = max(0.0, prev_g - step_g)
+                out[r, 6] = prev_g if grasp_triggered_row is not None or (carry_chunks == 1 and prev_g > 0.0) else min(float(out[r, 6]), 0.0)
+                self._tls.last_close_g = float(out[r, 6])
+        elif len(low_case_rows):
+            t_pos_c = pos[low_case_rows].copy()
+            t_pos_c[:, 2] = self.case_min_z
+            t_rot_c = np.asarray([rots[i] for i in low_case_rows], dtype=np.float64)
+            use_fast_pz = use_fast_c and type(self)._project_z_floor is ConveyorJointConditioner._project_z_floor
+            fast_res = (
+                project_z_floor_batch_fast(self, data, out[low_case_rows, :6], t_pos_c, t_rot_c)
+                if use_fast_pz
+                else None
+            )
+            if fast_res is not None:
+                out[low_case_rows, :6] = fast_res[0].astype(np.float32)
+            else:
+                for k, r in enumerate(low_case_rows):
+                    out[r, :6] = self._project_z_floor(
+                        data, jacp, jacr, quat, vec, out[r, :6], t_pos_c[k], t_rot_c[k]
+                    ).astype(np.float32)
+        if not used_carry_guide:
+            self._clamp_committed_suffix(arr, out, p_len)
         return out

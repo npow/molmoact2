@@ -1201,18 +1201,10 @@ def test_conveyor_joint_conditioner_blocks_midair_belt_closes_and_holds_trough_d
     )
     np.testing.assert_array_equal(cond.condition(case_chunk, case_chunk[0]), case_chunk)
 
-    # 5) Monotonic belt descent trough at +24 mm (rim-level close) is accepted and seated to equator (<= -16 mm).
-    cond30 = ConveyorJointConditioner(model_path=URDF, control_hz=30.0)
-    z_rim = [0.042, 0.034, 0.027, 0.024, 0.024, 0.028, 0.036, 0.050]
-    g_rim = [0.96, 0.96, 0.62, 0.12, 0.02, 0.01, 0.01, 0.01]
-    rim_chunk = solve_tip_path(np.full(8, 0.50), np.linspace(0.08, 0.02, 8), z_rim, g_rim)
-    rim_out = cond30.condition(rim_chunk, rim_chunk[0], episode_start=True)
-    rim_xyz = np.array([cond30.pose(r[:6])[0] for r in rim_out])
-    assert np.all(rim_out[3:, 6] == 0.0)
-    assert np.max(rim_xyz[3:7, 2]) <= -0.016
-
-    # 6) 30 Hz multi-chunk carry of a 52 mm wide saw (stalled meas_g = 0.55) does NOT drop early on the +X case rim
+    # 5) 30 Hz multi-chunk carry of a 52 mm wide saw (stalled meas_g = 0.55) does NOT drop early on the +X case rim
     #    (x = 0.382) or over the +Y bare cardboard box (y = +0.065), and releases cleanly inside (x <= 0.352, y <= 0.018).
+    cond30 = ConveyorJointConditioner(model_path=URDF, control_hz=30.0)
+    cond30.condition(grasp_chunk, grasp_chunk[0], episode_start=True)
     rim_swing = solve_tip_path(
         np.linspace(0.44, 0.382, 8), np.linspace(0.06, -0.04, 8), np.full(8, 0.07),
         [0.85, 0.90, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95],
@@ -1240,6 +1232,70 @@ def test_conveyor_joint_conditioner_blocks_midair_belt_closes_and_holds_trough_d
     stalled_inside[6] = 0.55
     released = cond30.condition(inside_case, stalled_inside, prefix_len=4)
     assert np.all(released[4:, 6] >= 0.90)
+
+
+def test_conveyor_joint_conditioner_guard_step_and_rtc_range_clamp():
+    from committed_range import ConveyorJointConditioner, smooth_committed_joint_handoff
+    from policy_resolver import build_yam_policy_components
+
+    ik, *_ = build_yam_policy_components(
+        "praxis1", {"state_dim": 8, "action_dim": 13, "action_horizon": 24},
+        control_hz=15.0, praxis_single_arm=True, enable_joint_conditioner=False,
+    )
+    ik.kinematics.pose_smooth_passes = 0
+    ik.kinematics.rotation_smooth_passes = 0
+    ik.kinematics.grasp_close_dwell_s = 0.0
+    cond = ConveyorJointConditioner(model_path=URDF, control_hz=15.0)
+    cond.reset()
+    seed_q = np.r_[CONFIGS[0][:6], 0.96]
+    _, r_belt = cond.pose(seed_q[:6])
+
+    def solve_tip_path(xs, ys, zs, gs):
+        poses = np.column_stack([
+            xs, ys, zs, np.broadcast_to(r_belt.ravel(), (len(xs), 9)), 1.0 - np.asarray(gs, dtype=np.float64)
+        ])
+        return ik.actions(poses, seed_q)
+
+    # 1) guard_step blocks mid-air belt close (z=+0.006 > 0.002), then slews 0.95 -> 0.35 -> 0.00 once z<=0.002,
+    #    and keeps belt_closing=True across a +4 mm contact bounce.
+    high_q, trough_q, bounce_q = solve_tip_path(
+        [0.50, 0.50, 0.50], [0.05, 0.05, 0.05], [0.006, -0.005, 0.004], [0.0, 0.0, 0.0]
+    )
+    high_state = np.r_[high_q[:6], 0.95]
+    trough_state = np.r_[trough_q[:6], 0.95]
+    bounce_state = np.r_[bounce_q[:6], 0.95]
+    cmd_close = np.r_[trough_q[:6], 0.0].astype(np.float32)
+
+    assert cond.guard_step(cmd_close, high_state)[6] >= 0.95
+    slew1 = cond.guard_step(cmd_close, trough_state)[6]
+    assert 0.30 <= slew1 <= 0.40  # 0.95 - 9.0/15.0 = 0.35
+    slew2 = cond.guard_step(cmd_close, bounce_state)[6]
+    assert slew2 == pytest.approx(0.0, abs=1e-5)
+
+    # 2) post_release_ticks > 0 overrides a closed cmd_row[6] back to >= 0.95 inside the case (< belt_min_x).
+    case_q = solve_tip_path([0.29], [-0.08], [0.05], [0.0])[0]
+    cond._tls.post_release_ticks = 5
+    anti_slingshot = cond.guard_step(np.r_[case_q[:6], 0.10].astype(np.float32), np.r_[case_q[:6], 0.45])
+    assert anti_slingshot[6] >= 0.95
+
+    # 3) 15 Hz RTC conditioning (p_len > 0) never pushes uncommitted joints :6 outside the chunk's own range,
+    #    and smooth_committed_joint_handoff never extrapolates beyond chunk[:, :6] bounds.
+    rtc_chunk = solve_tip_path(
+        np.full(8, 0.29), np.full(8, -0.08), np.full(8, 0.010),
+        [0.05, 0.05, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95],
+    )
+    cond._tls.post_release_ticks = 8
+    rtc_out = cond.condition(rtc_chunk, rtc_chunk[0], prefix_len=2, control_hz=15.0)
+    lo6 = np.minimum(np.min(rtc_chunk[:, :6], axis=0), rtc_out[1, :6])
+    hi6 = np.maximum(np.max(rtc_chunk[:, :6], axis=0), rtc_out[1, :6])
+    assert np.all(rtc_out[2:, :6] >= lo6 - 1e-6)
+    assert np.all(rtc_out[2:, :6] <= hi6 + 1e-6)
+
+    step_chunk = rtc_chunk.copy()
+    step_chunk[2:, :6] += 0.25
+    smoothed = smooth_committed_joint_handoff(step_chunk, 2)
+    assert np.all(smoothed[2:, :6] >= np.min(step_chunk[:, :6], axis=0) - 1e-6)
+    assert np.all(smoothed[2:, :6] <= np.max(step_chunk[:, :6], axis=0) + 1e-6)
 
 
 

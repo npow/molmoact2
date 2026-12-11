@@ -664,13 +664,14 @@ def run_policy_simulation(
                     robot_env.close()
                     realtime_metrics = sim_host.stop()
         else:
+            refill_threshold = lead if (use_committed or is_declared) else min(lead, 2)
             chunk_plan = (
                 None
                 if policy_adapter == "pi05_yam_red_cap"
                 else ChunkPlan(
                     schedule.chunk_fusion,
                     blend_rows=schedule.fusion_rows,
-                    hold_gripper_rows=0 if joint_conditioner is not None else schedule.hold_gripper_rows,
+                    hold_gripper_rows=schedule.hold_gripper_rows,
                 )
             )
             queued: list[np.ndarray] = []
@@ -688,7 +689,6 @@ def run_policy_simulation(
                     temporal_history.observe(formatted_tick, q_meas)
 
                 queued_len = len(chunk_plan) if chunk_plan is not None else len(queued)
-                refill_threshold = lead if (use_committed or is_declared) else min(lead, 2)
                 if queued_len <= refill_threshold:
                     chunks_requested += 1
                     if policy_adapter == "pi05_yam_red_cap":
@@ -790,6 +790,9 @@ def run_policy_simulation(
                     np.clip(command_gripper_aperture(q7_cmd[6], fam, target_kind=gripper_target_kind), 0.0, 1.0)
                 )
                 cmd_row = np.r_[q7_cmd[:6], g_cmd].astype(np.float32)
+                if joint_conditioner is not None:
+                    cmd_row = joint_conditioner.guard_step(cmd_row, q_meas)
+                    g_cmd = float(cmd_row[6])
                 if temporal_history is not None:
                     delta = np.clip(cmd_row[:6] - q_meas[:6], -0.5, 0.5)
                     q6_safe = np.clip(q_meas[:6] + delta, YAM_JOINT_MIN, YAM_JOINT_MAX)

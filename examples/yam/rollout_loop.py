@@ -632,6 +632,8 @@ def run(env, session, mask, *, seconds, instruction, shadow, lead_steps=8,
             cmd_measured = mask.validate_state(env.get_robot_state()["joint_positions"], name="measured state")
             motor_row = row.copy()
             motor_row[6] = command_gripper_aperture(motor_row[6], model_label, target_kind=gripper_target_kind)
+            if callable(getattr(joint_conditioner, "guard_step", None)):
+                motor_row = joint_conditioner.guard_step(motor_row, cmd_measured[:7])
             target = cmd_measured.copy()
             target[:7] = motor_row
             command = mask.command_target(target, cmd_measured)
@@ -681,6 +683,8 @@ def run(env, session, mask, *, seconds, instruction, shadow, lead_steps=8,
         cmd_measured = mask.validate_state(env.get_robot_state()["joint_positions"], name="measured state")
         motor_row = fused_row.copy()
         motor_row[6] = command_gripper_aperture(motor_row[6], model_label, target_kind=gripper_target_kind)
+        if callable(getattr(joint_conditioner, "guard_step", None)):
+            motor_row = joint_conditioner.guard_step(motor_row, cmd_measured[:7])
         target = cmd_measured.copy()
         target[:7] = motor_row
         new_command = mask.command_target(target, cmd_measured)

@@ -560,7 +560,11 @@ class ToolPoseActions:
                 pos = pos.copy()
                 pos[c0:end] += dz[:, None] * v_up[None, :]
                 g_open = g_open.copy()
-                g_open[c0:end] = np.minimum(g_open[c0:end], 0.0)
+                step_g = 9.0 / max(1.0, float(self.control_hz))
+                prev_g = float(g_open[c0 - 1]) if c0 > 0 else max(float(g_open[0]), 0.85)
+                for r in range(c0, end):
+                    prev_g = max(0.0, prev_g - step_g)
+                    g_open[r] = prev_g
         out = self._encode_pose_rows(arr, pos, mats, g_open)
         return out.astype(np.asarray(rows).dtype, copy=False)
 
