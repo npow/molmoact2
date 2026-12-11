@@ -492,19 +492,24 @@ def _checkpoint_geometry(contract: Any, policy_adapter="identity", *, allow_came
 
 def _checkpoint_pixels(value: Any, geometry: Mapping[str, Any]) -> Any:
     """Fit raw RGB pixels to the checkpoint tensor; H.264 encoding stays in Orchestral."""
+    import cv2
     import numpy as np
-    from PIL import Image
 
     pixels = _pixels(value)
     height, width = geometry.get("height"), geometry.get("width")
     if height and width and pixels.shape[:2] != (height, width):
         source_h, source_w = pixels.shape[:2]
         ratio = max(source_w / width, source_h / height)
-        size = (max(1, int(source_w / ratio)), max(1, int(source_h / ratio)))
-        resized = Image.fromarray(pixels).resize(size, Image.Resampling.BILINEAR)
-        canvas = Image.new("RGB", (width, height))
-        canvas.paste(resized, ((width - size[0]) // 2, (height - size[1]) // 2))
-        pixels = np.asarray(canvas)
+        nw, nh = max(1, int(source_w / ratio)), max(1, int(source_h / ratio))
+        resized = cv2.resize(pixels, (nw, nh), interpolation=cv2.INTER_LINEAR)
+        if (nh, nw) == (height, width):
+            pixels = resized
+        else:
+            canvas = np.zeros((height, width, 3), dtype=np.uint8)
+            y0 = (height - nh) // 2
+            x0 = (width - nw) // 2
+            canvas[y0:y0 + nh, x0:x0 + nw] = resized
+            pixels = canvas
     if geometry.get("layout") == "CHW":
         pixels = pixels.transpose(2, 0, 1)
     return np.ascontiguousarray(pixels)
