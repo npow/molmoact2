@@ -670,7 +670,7 @@ def run_policy_simulation(
                 else ChunkPlan(
                     schedule.chunk_fusion,
                     blend_rows=schedule.fusion_rows,
-                    hold_gripper_rows=schedule.hold_gripper_rows,
+                    hold_gripper_rows=0 if joint_conditioner is not None else schedule.hold_gripper_rows,
                 )
             )
             queued: list[np.ndarray] = []
@@ -688,7 +688,8 @@ def run_policy_simulation(
                     temporal_history.observe(formatted_tick, q_meas)
 
                 queued_len = len(chunk_plan) if chunk_plan is not None else len(queued)
-                if queued_len <= lead:
+                refill_threshold = lead if (use_committed or is_declared) else min(lead, 2)
+                if queued_len <= refill_threshold:
                     chunks_requested += 1
                     if policy_adapter == "pi05_yam_red_cap":
                         images_by_role = {

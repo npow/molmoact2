@@ -242,11 +242,28 @@ def _apply_policy_rig_cameras(
             nx, ny = pos_map[bname]
             b.set("pos", f"{nx:.4f} {ny:.4f} {old_z:.4f}")
 
-    for sname, sx, sy, rad, hh in (
-        (("holesaw_5_med", 0.505, y_first + 4.0 * y_step, 0.021, 0.026),
-         ("holesaw_6_wide", 0.520, y_first + 5.0 * y_step, 0.025, 0.025))
-        if max_seconds >= 20.0 else ()
-    ):
+    extra_saws = []
+    extra_dists = []
+    if max_seconds >= 20.0:
+        extra_saws.extend([
+            ("holesaw_5_med", 0.505, y_first + 4.0 * y_step, 0.021, 0.026),
+            ("holesaw_6_wide", 0.520, y_first + 5.0 * y_step, 0.025, 0.025),
+        ])
+        extra_dists.extend([
+            ("yellow_tri_5", 0.515, y_first + 4.5 * y_step),
+            ("yellow_tri_6", 0.490, y_first + 5.5 * y_step),
+        ])
+    if max_seconds >= 42.0:
+        extra_saws.extend([
+            ("holesaw_7_med", 0.500, y_first + 6.0 * y_step, 0.021, 0.026),
+            ("holesaw_8_narrow", 0.492, y_first + 7.0 * y_step, 0.016, 0.026),
+        ])
+        extra_dists.extend([
+            ("yellow_tri_7", 0.518, y_first + 6.5 * y_step),
+            ("yellow_tri_8", 0.488, y_first + 7.5 * y_step),
+        ])
+
+    for sname, sx, sy, rad, hh in extra_saws:
         sz = BELT_TOP_Z + hh + 0.001
         b = ET.SubElement(worldbody, "body", {"name": sname, "pos": f"{sx:.4f} {sy:.4f} {sz:.4f}", "quat": "1 0 0 0"})
         ET.SubElement(b, "freejoint", {"name": f"{sname}_free"})
@@ -282,11 +299,7 @@ def _apply_policy_rig_cameras(
         if holesaw_names is not None:
             holesaw_names.append(sname)
 
-    for dname, dx, dy in (
-        (("yellow_tri_5", 0.515, y_first + 4.5 * y_step),
-         ("yellow_tri_6", 0.490, y_first + 5.5 * y_step))
-        if max_seconds >= 20.0 else ()
-    ):
+    for dname, dx, dy in extra_dists:
         b = ET.SubElement(worldbody, "body", {"name": dname, "pos": f"{dx:.4f} {dy:.4f} {BELT_TOP_Z + 0.016:.4f}"})
         ET.SubElement(b, "freejoint", {"name": f"{dname}_free"})
         ET.SubElement(
@@ -548,7 +561,7 @@ def build_holesaw_sim_model(
         },
     )
 
-    belt_half_len = max(BELT_HALF_LEN, 16.0 * belt_speed_mps)
+    belt_half_len = max(BELT_HALF_LEN, 16.0 * belt_speed_mps, 0.65 * max_seconds * belt_speed_mps + 1.2)
     belt_body = ET.SubElement(
         worldbody,
         "body",
