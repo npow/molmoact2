@@ -43,13 +43,42 @@ class ToolPoseActions:
     grasp_close_dwell_rows = None
     grasp_close_z_ceiling = 0.035
 
-    def __init__(self, *, model_path, base_body, tool_body, joint_names, max_joint_step_rad, control_hz=15.0):
+    def __init__(
+        self,
+        *,
+        model_path,
+        base_body,
+        tool_body,
+        joint_names,
+        max_joint_step_rad,
+        control_hz=15.0,
+        base_rotation=None,
+        base_translation=None,
+    ):
         import mujoco
         from scipy.optimize import least_squares
 
         self._mj = mujoco
         self._least_squares = least_squares
         self.control_hz = float(control_hz)
+        self._has_base_transform = base_rotation is not None or base_translation is not None
+        self._base_rotation = (
+            np.eye(3, dtype=np.float64) if base_rotation is None else np.asarray(base_rotation, dtype=np.float64)
+        )
+        self._base_translation = (
+            np.zeros(3, dtype=np.float64)
+            if base_translation is None
+            else np.asarray(base_translation, dtype=np.float64)
+        )
+        if (
+            self._base_rotation.shape != (3, 3)
+            or self._base_translation.shape != (3,)
+            or not np.isfinite(self._base_rotation).all()
+            or not np.isfinite(self._base_translation).all()
+            or not np.allclose(self._base_rotation @ self._base_rotation.T, np.eye(3), atol=1e-6)
+            or np.linalg.det(self._base_rotation) <= 0
+        ):
+            raise ValueError("Base transform needs a proper 3x3 rotation and a 3-vector translation")
         spec = mujoco.MjSpec.from_file(str(Path(model_path).expanduser()))
         # Preserve fixed tool and base links in URDFs.
         spec.compiler.fusestatic = False
@@ -105,7 +134,11 @@ class ToolPoseActions:
         self._mj.mj_kinematics(self.model, data)
         base_rotation = data.xmat[self.base].reshape(3, 3)
         offset = data.xpos[self.tool] - data.xpos[self.base]
-        return base_rotation.T @ offset, base_rotation.T @ data.xmat[self.tool].reshape(3, 3)
+        pos = base_rotation.T @ offset
+        rot = base_rotation.T @ data.xmat[self.tool].reshape(3, 3)
+        if self._has_base_transform:
+            return self._base_rotation @ pos + self._base_translation, self._base_rotation @ rot
+        return pos, rot
 
     def _rotvec(self, rotation):
         quat, vector = self._quat, self._vec
@@ -160,7 +193,7 @@ class ToolPoseActions:
 
     def _frame_rotation(self):
         """Rotation from the base frame to the policy frame; None when they coincide."""
-        return None
+        return self._base_rotation if self._has_base_transform else None
 
     def _jacobian(self, data, joints, kinematics_current=False):
         """Position and angular Jacobians of the tool in the policy frame (3 x 6 each).
@@ -502,8 +535,8 @@ class ToolPoseActions:
 
     def _can_use_fast_c_ik(self):
         return (
-            type(self)._pose in (ToolPoseActions._pose, QuatToolPoseActions._pose, HolesawBimanualActions._pose)
-            and type(self)._frame_rotation in (ToolPoseActions._frame_rotation, QuatToolPoseActions._frame_rotation)
+            type(self)._pose is ToolPoseActions._pose
+            and type(self)._frame_rotation is ToolPoseActions._frame_rotation
             and type(self)._solve is ToolPoseActions._solve
             and type(self)._damped_solve is ToolPoseActions._damped_solve
             and "_solve" not in self.__dict__
@@ -522,18 +555,6 @@ class ToolPoseActions:
             bad = (np.linalg.det(matrices) <= 0) | (np.abs(matrices @ matrices.transpose(0, 2, 1) - np.eye(3)).max((1, 2)) > 0.05)
             if bad.any():
                 raise ValueError(f"Invalid rotation matrix in tool action row {int(np.argmax(bad))}")
-            rot_passes = int(self.rotation_smooth_passes)
-            if rot_passes > 0 and len(rows) >= 2 and np.all((rows[:, -1] >= 0) & (rows[:, -1] <= 1)):
-                mats = self._orthonormalize_rows(rows[:, 3:12])
-                if mats is not None:
-                    for _ in range(rot_passes):
-                        pad = np.concatenate((mats[:1], mats, mats[-1:]), axis=0)
-                        blended = self._orthonormalize_rows((0.25 * pad[:-2] + 0.50 * pad[1:-1] + 0.25 * pad[2:]).reshape(len(rows), 9))
-                        if blended is None:
-                            break
-                        mats = blended
-                    rows = rows.copy()
-                    rows[:, 3:12] = mats.reshape(len(rows), 9)
 
         grippers = 1.0 - rows[:, -1] if matrix_policy else rows[:, -1]
         first = rows[:, 3:6].copy()
@@ -551,6 +572,18 @@ class ToolPoseActions:
         second /= norms1[:, None]
         third = np.cross(first, second)
         target_mats = np.stack((first, second, third), axis=1)
+        rot_passes = int(self.rotation_smooth_passes)
+        if rot_passes > 0 and len(rows) >= 2:
+            mats = target_mats
+            for _ in range(rot_passes):
+                pad = np.concatenate((mats[:1], mats, mats[-1:]), axis=0)
+                blended = self._orthonormalize_rows(
+                    (0.25 * pad[:-2] + 0.50 * pad[1:-1] + 0.25 * pad[2:]).reshape(len(rows), 9)
+                )
+                if blended is None:
+                    break
+                mats = blended
+            target_mats = mats
 
         if self._can_use_fast_c_ik():
             from _fast_tool_ik import solve_pose_sequence_fast
@@ -598,22 +631,6 @@ class QuatToolPoseActions(ToolPoseActions):
     # commands. Row 0 is therefore bounded only by the joint limits and this generous cap; the executor's per-tick clamp
     # limits the actual motion. Later rows keep the per-row step bound (consecutive rows are one control tick apart).
     first_row_max_step_rad = 1.0
-
-    def __init__(self, *, base_rotation=None, base_translation=None, **kwargs):
-        super().__init__(**kwargs)
-        self._base_rotation = np.eye(3) if base_rotation is None else np.asarray(base_rotation, dtype=np.float64)
-        self._base_translation = np.zeros(3) if base_translation is None else np.asarray(base_translation, dtype=np.float64)
-        if (self._base_rotation.shape != (3, 3) or self._base_translation.shape != (3,)
-                or not np.allclose(self._base_rotation @ self._base_rotation.T, np.eye(3), atol=1e-6)
-                or np.linalg.det(self._base_rotation) <= 0):
-            raise ValueError("Base transform needs a proper 3x3 rotation and a 3-vector translation")
-
-    def _frame_rotation(self):
-        return self._base_rotation
-
-    def _pose(self, data, joints):
-        position, rotation = super()._pose(data, joints)
-        return self._base_rotation @ position + self._base_translation, self._base_rotation @ rotation
 
     def state(self, joint_state, *, matrix_policy=False):
         state = self._checked_state(joint_state)
@@ -685,12 +702,12 @@ class QuatToolPoseActions(ToolPoseActions):
 
 
 class ConveyorToolPoseMixin:
-    """Shared physical conditioning for every Cartesian tool-pose conveyor policy (Praxis, Rho, Verne, ...).
+    """Shared physical conditioning constants for Cartesian tool-pose conveyor trajectories.
 
-    Every tool-pose model shares the same physical URDF kinematics, leader-command row-0 lag, home-stop
+    Every tool-pose checkpoint shares the same physical URDF kinematics, leader-command row-0 lag, home-stop
     compression, Nyquist checkerboard anti-aliasing, and 200 ms fingertip belt-trough close dwell — computed
-    automatically from ``control_hz`` and the URDF's ``tool -> grasp_site`` offset regardless of whether the
-    checkpoint encodes rotations as 3x3 matrices (Praxis), 6D rows (Verne), or quaternions (Rho).
+    automatically from ``control_hz`` and the URDF's ``tool -> grasp_site`` offset via ``DeclaredToolPoses``
+    regardless of rotation encoding.
     """
 
     first_row_max_step_rad = 1.0
@@ -700,116 +717,8 @@ class ConveyorToolPoseMixin:
     pose_smooth_passes = 1
     joint_smooth_passes = 1
     grasp_close_dwell_s = 0.20
-    grasp_close_z_ceiling = 0.022
+    grasp_close_z_ceiling = 0.028
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.max_step = max(self.max_step, self.step_floor_rad)
-
-
-class HolesawRhoActions(ConveyorToolPoseMixin, QuatToolPoseActions):
-    """Holesaw 30 Hz Rho adapter: inherits shared conveyor tool-pose Nyquist filtering & 200 ms fingertip
-    belt-trough dwell while keeping 0.5 mm interior precision and accepting ~8.5 deg off-manifold quaternions."""
-
-    position_tolerance = 0.0005
-    rotation_tolerance = 0.015
-    accept_norm = 10.0
-    sub_stop_accept_norm = 25.0
-
-
-class HolesawVerneActions(ConveyorToolPoseMixin, ToolPoseActions):
-    """Holesaw Verne adapter: inherits shared conveyor tool-pose Nyquist filtering, 200 ms fingertip dwell
-    (mapped automatically from flange ``gripper`` to ``grasp_site``), and sub-stop home projection."""
-
-    accept_norm = 2.0
-    rotation_tolerance = 0.08
-
-
-class HolesawSingleArmActions(ConveyorToolPoseMixin, ToolPoseActions):
-    """The single-arm Holesaw Praxis checkpoint (hf://orchestrallabs/praxis-1-holesaw-single-arm): the working
-    arm alone, its pose at ``grasp_site`` in its own base frame, as the dataset recorded it (no rig mount, no
-    parked arm). Inherits shared ``ConveyorToolPoseMixin`` conditioning."""
-
-    step_floor_rad = 0.2
-    accept_norm = 2
-    sub_stop_accept_norm = 20
-    rotation_tolerance = 0.1
-    step_regularization = 4.0
-    rotation_smooth_passes = 1
-
-
-class HolesawRecipeBimanualActions(HolesawSingleArmActions):
-    """Bimanual Praxis-1 Holesaw checkpoints trained by ``orchestral/models/praxis1/finetune.py``:
-    working arm in the left slot (``0..7`` / ``0..12``) in its own base frame at ``grasp_site``, and the dataset's
-    constant base-frame parked right arm in the right slot (``8..15`` / ``13..25``)."""
-
-    parked_state = np.array([-0.234083, 0.069007, 0.151377, -0.13859866,
-                             0.73765181, -0.05479971, -0.65852654, 0.009264], dtype=np.float32)
-
-    def state(self, joint_state, *, matrix_policy=True):
-        return np.r_[super().state(joint_state, matrix_policy=True), self.parked_state]
-
-    def committed(self, joint_targets, *, matrix_policy=True):
-        working = super().committed(joint_targets, matrix_policy=True)
-        matrix = np.empty(9)
-        self._mj.mju_quat2Mat(matrix, self.parked_state[3:7].astype(np.float64))
-        parked = np.r_[self.parked_state[:3], matrix, self.parked_state[-1]].astype(np.float32)
-        return np.column_stack((working, np.broadcast_to(parked, (len(working), 13))))
-
-    def smooth_pose_chunk(self, rows, *, anchor_pose=None):
-        arr = np.asarray(rows)
-        if arr.ndim != 2 or arr.shape[1] != 26 or len(arr) < 2:
-            return rows
-        left_anchor = None if anchor_pose is None else np.asarray(anchor_pose)[:13]
-        out = arr.copy()
-        out[:, :13] = super().smooth_pose_chunk(arr[:, :13], anchor_pose=left_anchor)
-        return out
-
-    def actions(self, rows, joint_state, *, matrix_policy=True, from_measured=True):
-        rows = np.asarray(rows)
-        if rows.ndim != 2 or rows.shape[1] != 26 or not np.isfinite(rows).all():
-            raise ValueError("Bimanual Holesaw actions must have 26 finite values per row")
-        return super().actions(rows[:, :13], joint_state, matrix_policy=True, from_measured=from_measured)
-
-
-class HolesawBimanualActions(ToolPoseActions):
-    """The Holesaw training rig puts the physical working arm in the right policy slot."""
-
-    # Row 0 is solved from the MEASURED joints, which lag the model's first command (Holesaw actions are leader
-    # commands), so it needs the same generous cap as QuatToolPoseActions; the executor's per-tick cap
-    # (both_arm_max_delta) limits the actual motion. Later rows keep the per-row step bound.
-    first_row_max_step_rad = 1.0
-    # The arm starts a run near all-zero joints, a near-singular pose (smallest tool-Jacobian singular value 0.046,
-    # against 0.125 mid-workspace): unfolding the wrist takes 0.2-0.27 rad in rows 2-4, past the 0.12 rad per-row bound,
-    # so a cold-start chunk stopped after 1-4 rows (or 0) and was replanned. The executor follows up to 0.2 rad per
-    # tick (both_arm_max_delta), so the plan may use that; at this pose the solver also lands 3-4 mm from a target,
-    # past the default 2 mm acceptance. On 14 real Holesaw starts this solves all 24 rows (worst error 3.2 mm).
-    step_floor_rad = 0.2
-    accept_norm = 2
-    working_mount = np.array([0.29985, -0.30516, 0.30165])
-    parked_state = np.array([0.06576730, 0.37384747, 0.45302705, -0.13859866,
-                             0.73765181, -0.05479971, -0.65852654, 0.009264], dtype=np.float32)
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.max_step = max(self.max_step, self.step_floor_rad)
-
-    def _pose(self, data, joints):
-        position, rotation = super()._pose(data, joints)
-        return self.working_mount + position, rotation
-
-    def state(self, joint_state, *, matrix_policy=True):
-        return np.r_[self.parked_state, super().state(joint_state, matrix_policy=True)]
-
-    def committed(self, joint_targets, *, matrix_policy=True):
-        working = super().committed(joint_targets)
-        matrix = np.empty(9)
-        self._mj.mju_quat2Mat(matrix, self.parked_state[3:7].astype(np.float64))
-        parked = np.r_[self.parked_state[:3], matrix, self.parked_state[-1]].astype(np.float32)
-        return np.column_stack((np.broadcast_to(parked, (len(working), 13)), working))
-
-    def actions(self, rows, joint_state, *, matrix_policy=True, from_measured=True):
-        rows = np.asarray(rows)
-        if rows.ndim != 2 or rows.shape[1] != 26 or not np.isfinite(rows).all():
-            raise ValueError("Bimanual Holesaw actions must have 26 finite values per row")
-        return super().actions(rows[:, 13:], joint_state, matrix_policy=True, from_measured=from_measured)

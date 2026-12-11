@@ -1,0 +1,23 @@
+{
+  "control_rate_hz": 15,
+  "frame_stream": true,
+  "tools": {
+    "grasp_site": {
+      "urdf_sha256": "7440298c24f726b6bb9c70ca90297e585619a7f4e952b4e2f63657548a29255a",
+      "base_link": "base",
+      "link": "grasp_site",
+      "xyz": [0.0, 0.0, 0.0],
+      "rpy": [0.0, 0.0, 0.0]
+    }
+  },
+  "state": [
+    {"name": "tool", "kind": "tool_position", "width": 3, "tool": "grasp_site"},
+    {"name": "rotation", "kind": "tool_rotation", "width": 4, "tool": "grasp_site", "encoding": "quaternion_wxyz"},
+    {"name": "gripper", "kind": "gripper", "width": 1, "open_value": 0.0, "closed_value": 1.0}
+  ],
+  "action": [
+    {"name": "tool", "kind": "tool_position", "width": 3, "tool": "grasp_site", "reference": "absolute"},
+    {"name": "rotation", "kind": "tool_rotation", "width": 9, "tool": "grasp_site", "encoding": "matrix", "reference": "absolute"},
+    {"name": "gripper", "kind": "gripper", "width": 1, "open_value": 0.0, "closed_value": 1.0, "reference": "absolute"}
+  ]
+}

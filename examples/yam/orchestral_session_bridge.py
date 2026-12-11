@@ -958,9 +958,11 @@ class OrchestralDirectHost(OrchestralSessionHost):
     """A standalone Orchestral ConnectGrant session."""
 
     def __init__(self, *, grant, instruction=None, timeout_sec=None,
-                 observation_encoding="h264", h264_crf=None, policy_adapter="identity"):
+                 observation_encoding="h264", h264_crf=None, policy_adapter="identity",
+                 allow_camera_subset=False, camera_map=None):
         super().__init__(deployment_id="self-hosted", instruction=instruction,
-                         observation_encoding=observation_encoding, policy_adapter=policy_adapter)
+                         observation_encoding=observation_encoding, policy_adapter=policy_adapter,
+                         allow_camera_subset=allow_camera_subset, camera_map=camera_map)
         if h264_crf is not None:
             raise OrchestralBridgeError("Orchestral does not expose h264_crf; unset this option")
         self._grant_path = grant

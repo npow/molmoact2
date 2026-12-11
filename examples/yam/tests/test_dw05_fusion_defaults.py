@@ -14,21 +14,20 @@ import managed_rollout
 YAM = Path(__file__).resolve().parents[1]
 
 
-def test_only_dw05_fuses_by_default_and_committed_actions_always_splice():
-    assert managed_rollout.CHUNK_FUSION_DEFAULTS == {"dw05": "crossfade", "rho": "crossfade"}
-    assert managed_rollout.default_chunk_fusion("dw05", committed=False) == "crossfade"
-    assert managed_rollout.default_chunk_fusion("rho", committed=False) == "crossfade"
-    assert managed_rollout.default_chunk_fusion("dw05", committed=True) == "splice"
-    assert managed_rollout.default_chunk_fusion("rho", committed=True) == "splice"
-    for family in ("dreamzero", "fastwam", "aw0", "gr00t", "pi05", "longwam", "praxis1"):
-        assert managed_rollout.default_chunk_fusion(family, committed=False) == "splice"
+def test_committed_actions_splice_and_non_rtc_fallback_crossfades():
+    assert managed_rollout.default_chunk_fusion(committed=True) == "splice"
+    assert managed_rollout.default_chunk_fusion(committed=False) == "crossfade"
 
 
-def test_dw05_holds_the_gripper_against_premature_opening():
-    assert managed_rollout.HOLD_GRIPPER_ROWS["dw05"] == 4
-    assert managed_rollout.HOLD_GRIPPER_ROWS["dexmal"] == 4
-    assert managed_rollout.HOLD_GRIPPER_ROWS["praxis1"] == 3
-    assert "declared" not in managed_rollout.HOLD_GRIPPER_ROWS
+def test_non_rtc_crossfade_holds_gripper_for_200ms_by_rate():
+    from policy_resolver import resolve_rollout_schedule
+
+    identity_15 = dict(state_dim=7, action_dim=7, action_horizon=32)
+    identity_30 = dict(state_dim=8, action_dim=8, action_horizon=32)
+    assert resolve_rollout_schedule("dw05", identity_15, committed_actions=True).hold_gripper_rows == 0
+    assert resolve_rollout_schedule("dw05", identity_15, no_committed_actions=True).hold_gripper_rows == 3
+    assert resolve_rollout_schedule("rho", identity_30, no_committed_actions=True).hold_gripper_rows == 6
+    assert resolve_rollout_schedule("declared", identity_30, no_committed_actions=True).hold_gripper_rows == 0
 
 
 @pytest.mark.parametrize("family, requested, expected", [
@@ -119,7 +118,7 @@ def test_dw05_holesaw_deployment_defaults_to_crossfade_and_opts_in_to_committed(
     assert fallback_settings["committed_actions"] is False
     assert fallback_settings["chunk_fusion"] == "crossfade"
     assert fallback_settings["fusion_rows"] == 3
-    assert fallback_settings["prefetch_lead_steps"] == 4
+    assert fallback_settings["prefetch_lead_steps"] == 3
 
 
 def test_dw05_state_gripper_overdrive_squeezes_grasped_widths_without_early_slam_or_open_push():

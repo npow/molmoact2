@@ -119,11 +119,11 @@ def test_managed_pi_dispatch_forwards_parsed_seed(monkeypatch):
         ),
     )
     dispatched_args = []
-    monkeypatch.setattr(managed_rollout.runpy, "run_path", lambda *args, **kwargs: dispatched_args.extend(sys.argv))
+    monkeypatch.setattr(managed_rollout.rtc_rollout, "main", lambda argv=None: dispatched_args.extend(argv or []) or 0)
 
     managed_rollout.main()
 
-    assert dispatched_args[0].endswith("rtc_rollout.py")
+    assert "--orchestral-deployment" in dispatched_args
     assert dispatched_args[-2:] == ["--noise-seed", "0"]
 
 

@@ -71,12 +71,24 @@ def decode_rotations(values, encoding):
     """Rows of a declared encoding to the nearest rotation matrices ``(N, 3, 3)``."""
     v = np.asarray(values, dtype=np.float64)
     if encoding == "matrix_rows":
-        first = v[:, :3] / np.linalg.norm(v[:, :3], axis=1, keepdims=True)
+        norms0 = np.linalg.norm(v[:, :3], axis=1, keepdims=True)
+        if np.any(norms0 < 1e-6):
+            raise ValueError(f"Degenerate rotation row in {encoding}")
+        first = v[:, :3] / norms0
         second = v[:, 3:6] - np.sum(first * v[:, 3:6], axis=1, keepdims=True) * first
-        second /= np.linalg.norm(second, axis=1, keepdims=True)
+        norms1 = np.linalg.norm(second, axis=1, keepdims=True)
+        if np.any(norms1 < 1e-6):
+            raise ValueError(f"Degenerate second rotation row in {encoding}")
+        second /= norms1
         return np.stack([first, second, np.cross(first, second)], axis=1)
     if encoding == "matrix":
-        u, _, vt = np.linalg.svd(v.reshape(-1, 3, 3))
+        matrices = v.reshape(-1, 3, 3)
+        bad = (np.linalg.det(matrices) <= 0) | (
+            np.abs(matrices @ matrices.transpose(0, 2, 1) - np.eye(3)).max((1, 2)) > 0.05
+        )
+        if bad.any():
+            raise ValueError(f"Invalid rotation matrix in tool action row {int(np.argmax(bad))}")
+        u, _, vt = np.linalg.svd(matrices)
         u[:, :, 2] *= np.where(np.linalg.det(u @ vt) < 0, -1.0, 1.0)[:, None]
         return u @ vt
     if encoding == "axis_angle":
@@ -87,7 +99,11 @@ def decode_rotations(values, encoding):
         return np.eye(3) + np.sin(angle)[:, None, None] * k + (1 - np.cos(angle))[:, None, None] * (k @ k)
     if encoding in ("quaternion_wxyz", "quaternion_xyzw"):
         q = v if encoding == "quaternion_wxyz" else v[:, [3, 0, 1, 2]]
-        w, x, y, z = (q / np.linalg.norm(q, axis=1, keepdims=True)).T
+        norms = np.linalg.norm(q, axis=1, keepdims=True)
+        bad_q = np.abs(norms[:, 0] - 1.0) > 0.1
+        if bad_q.any():
+            raise ValueError(f"Invalid quaternion in tool action row {int(np.argmax(bad_q))}")
+        w, x, y, z = (q / norms).T
         return np.stack([
             np.stack([1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)], axis=1),
             np.stack([2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)], axis=1),
@@ -109,9 +125,10 @@ def _description(digest, descriptions):
 
 def tool_kinematics(frame, *, descriptions, joint_names, max_joint_step_rad, first_row_max_step_rad=None,
                     joint_limit_margin_rad=0.0, accept_norm=None, sub_stop_accept_norm=None,
-                    rotation_tolerance=None, step_regularization=0.0, pose_smooth_passes=0,
-                    joint_smooth_passes=0, grasp_close_dwell_s=0.0, control_hz=15.0,
-                    joint_bounds=None):
+                    position_tolerance=None, rotation_tolerance=None, step_regularization=0.0,
+                    rotation_smooth_passes=0, pose_smooth_passes=0, joint_smooth_passes=0,
+                    grasp_close_dwell_s=0.0, grasp_close_z_ceiling=None, control_hz=15.0,
+                    joint_bounds=None, base_rotation=None, base_translation=None):
     """``ToolPoseActions`` whose tool body is exactly the declared tool frame.
 
     The description must be byte-identical to the declared one. Its visual and collision geometry is
@@ -145,18 +162,24 @@ def tool_kinematics(frame, *, descriptions, joint_names, max_joint_step_rad, fir
     try:
         kinematics = ToolPoseActions(model_path=file.name, base_body=frame["base_link"], tool_body=_TOOL_BODY,
                                      joint_names=joint_names, max_joint_step_rad=max_joint_step_rad,
-                                     control_hz=control_hz)
+                                     control_hz=control_hz, base_rotation=base_rotation,
+                                     base_translation=base_translation)
         kinematics.first_row_max_step_rad = first_row_max_step_rad
         if accept_norm is not None:  # a solve is accepted within this many position/rotation tolerances
             kinematics.accept_norm = accept_norm
         if sub_stop_accept_norm is not None:
             kinematics.sub_stop_accept_norm = sub_stop_accept_norm
+        if position_tolerance is not None:
+            kinematics.position_tolerance = float(position_tolerance)
         if rotation_tolerance is not None:
             kinematics.rotation_tolerance = float(rotation_tolerance)
         kinematics.step_regularization = float(step_regularization)
+        kinematics.rotation_smooth_passes = int(rotation_smooth_passes)
         kinematics.pose_smooth_passes = int(pose_smooth_passes)
         kinematics.joint_smooth_passes = int(joint_smooth_passes)
         kinematics.grasp_close_dwell_s = float(grasp_close_dwell_s)
+        if grasp_close_z_ceiling is not None:
+            kinematics.grasp_close_z_ceiling = float(grasp_close_z_ceiling)
         if joint_bounds:
             name_to_idx = {name: idx for idx, name in enumerate(joint_names)}
             for name, (low, high) in joint_bounds.items():
@@ -231,9 +254,11 @@ class DeclaredToolPoses:
 
     def __init__(self, semantics, *, state_dim, action_shape, descriptions, joint_names, max_joint_step_rad,
                  first_row_max_step_rad=None, joint_limit_margin_rad=0.0, accept_norm=None,
-                 sub_stop_accept_norm=None, rotation_tolerance=None, step_regularization=0.0,
-                 pose_smooth_passes=0, joint_smooth_passes=0, grasp_close_dwell_s=0.0,
+                 sub_stop_accept_norm=None, position_tolerance=None, rotation_tolerance=None,
+                 step_regularization=0.0, rotation_smooth_passes=0, pose_smooth_passes=0,
+                 joint_smooth_passes=0, grasp_close_dwell_s=0.0, grasp_close_z_ceiling=None,
                  joint_bounds=None, workspace_bounds=None, group=None,
+                 base_rotation=None, base_translation=None,
                  robot_gripper=(1.0, 0.0),
                  gripper_tolerance=0.0):
         if not isinstance(semantics, dict):
@@ -285,13 +310,18 @@ class DeclaredToolPoses:
                                           first_row_max_step_rad=first_row_max_step_rad,
                                           joint_limit_margin_rad=joint_limit_margin_rad, accept_norm=accept_norm,
                                           sub_stop_accept_norm=sub_stop_accept_norm,
+                                          position_tolerance=position_tolerance,
                                           rotation_tolerance=rotation_tolerance,
                                           step_regularization=step_regularization,
+                                          rotation_smooth_passes=rotation_smooth_passes,
                                           pose_smooth_passes=pose_smooth_passes,
                                           joint_smooth_passes=joint_smooth_passes,
                                           grasp_close_dwell_s=grasp_close_dwell_s,
+                                          grasp_close_z_ceiling=grasp_close_z_ceiling,
                                           control_hz=self.control_rate_hz,
-                                          joint_bounds=joint_bounds)
+                                          joint_bounds=joint_bounds,
+                                          base_rotation=base_rotation,
+                                          base_translation=base_translation)
         d0 = self.kinematics._mj.MjData(self.kinematics.model)
         _, home_rot = self.kinematics._pose(d0, np.zeros(len(joint_names)))
         self._forward_z_sign = -1.0 if float(home_rot[0, 2]) < 0.0 else 1.0
@@ -343,7 +373,8 @@ class DeclaredToolPoses:
                 undriven = segment.get("undriven_value")
                 if undriven is None and segment["kind"] != "unused":
                     raise ValueError(f"segment {segment['name']!r} is another limb's and declares no undriven_value")
-                columns.append(np.tile(np.asarray(undriven or [0.0] * segment["width"], np.float64), (len(positions), 1)))
+                fill = [0.0] * segment["width"] if undriven is None else undriven
+                columns.append(np.tile(np.asarray(fill, np.float64), (len(positions), 1)))
             elif segment["kind"] == "tool_position":
                 columns.append(positions)
             elif segment["kind"] == "tool_rotation":
@@ -368,19 +399,9 @@ class DeclaredToolPoses:
         positions, rotations = self._poses(joint_state[None])
         return self._rows(self.state_segments, positions, rotations, joint_state[None, 6])[0]
 
-    def actions(self, rows, joint_state, *, matrix_policy=False, from_measured=True):
-        """Joint targets and gripper ``(<= K, 7)`` for the model's rows, solved from ``joint_state``.
-
-        The chunk ends before the first pose out of reach or of the joint step bound; a first row out of
-        reach raises ``UnreachableToolPose``. Without a declared gripper the measured aperture is kept.
-        """
-        rows = np.asarray(rows, dtype=np.float64)
-        joint_state = np.asarray(joint_state, dtype=np.float64)
-        width = sum(segment["width"] for segment in self.action_segments)
-        if rows.ndim != 2 or rows.shape[1] != width or not np.isfinite(rows).all():
-            raise ValueError(f"actions must be finite rows of {width} values")
+    def _to_canonical(self, rows, default_aperture):
         canonical = np.empty((len(rows), 10))
-        canonical[:, 9] = np.clip(joint_state[6], 0, 1)
+        canonical[:, 9] = default_aperture
         column = 0
         for segment in self.action_segments:
             values = rows[:, column:column + segment["width"]]
@@ -393,7 +414,27 @@ class DeclaredToolPoses:
                 canonical[:, 3:9] = decode_rotations(values, segment["encoding"])[:, :2].reshape(-1, 6)
             else:
                 canonical[:, 9] = self._to_robot_aperture(values[:, 0], segment)
-        canonical = self.kinematics.smooth_pose_chunk(canonical)
+        return canonical
+
+    def actions(self, rows, joint_state, *, matrix_policy=False, from_measured=True, anchor_pose=None):
+        """Joint targets and gripper ``(<= K, 7)`` for the model's rows, solved from ``joint_state``.
+
+        The chunk ends before the first pose out of reach or of the joint step bound; a first row out of
+        reach raises ``UnreachableToolPose``. Without a declared gripper the measured aperture is kept.
+        """
+        rows = np.asarray(rows, dtype=np.float64)
+        joint_state = np.asarray(joint_state, dtype=np.float64)
+        width = sum(segment["width"] for segment in self.action_segments)
+        if rows.ndim != 2 or rows.shape[1] != width or not np.isfinite(rows).all():
+            raise ValueError(f"actions must be finite rows of {width} values")
+        default_aperture = float(np.clip(joint_state[6], 0, 1))
+        canonical = self._to_canonical(rows, default_aperture)
+        canonical_anchor = None
+        if anchor_pose is not None:
+            anchor_arr = np.asarray(anchor_pose, dtype=np.float64).reshape(1, width)
+            if np.isfinite(anchor_arr).all():
+                canonical_anchor = self._to_canonical(anchor_arr, default_aperture)[0]
+        canonical = self.kinematics.smooth_pose_chunk(canonical, anchor_pose=canonical_anchor)
         if self.workspace_bounds is not None:
             canonical = guard_forward_workspace(canonical, self.workspace_bounds, forward_sign=self._forward_z_sign)
         return self.kinematics.actions(canonical, joint_state, matrix_policy=False, from_measured=from_measured)

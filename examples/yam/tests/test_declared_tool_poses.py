@@ -260,17 +260,19 @@ def test_30hz_rollout_keeps_encoder_lead_unclipped_and_releases_motors_before_re
         events.append("loop.interrupt")
         raise KeyboardInterrupt
 
+    import rollout_loop
+
     monkeypatch.chdir(CONFIGS.parents[2])
     monkeypatch.setattr("builtins.input", lambda _: "")
     monkeypatch.setattr("rerun.RecordingStream", lambda *a, **kw: FakeRecording())
     monkeypatch.setattr(launch_yaml_eval_molmoact, "_build_env", fake_build_env)
     monkeypatch.setattr(run_recording, "recording", fake_run_recording)
     monkeypatch.setattr(managed_rollout, "record_settings", lambda *a, **kw: None)
-    orig_run_path = managed_rollout.runpy.run_path
+    monkeypatch.setattr(rollout_loop, "run", fake_run)
     monkeypatch.setattr(
-        managed_rollout.runpy, "run_path",
-        lambda path: {**orig_run_path(path), "run": fake_run,
-                      "RolloutTrace": lambda *a, **kw: SimpleNamespace(stop=lambda: events.append("trace.stop"))},
+        rollout_loop,
+        "RolloutTrace",
+        lambda *a, **kw: SimpleNamespace(stop=lambda: events.append("trace.stop")),
     )
 
     warmup_calls = []
@@ -740,6 +742,10 @@ def test_semantics_presets_and_realtime_rtc_sim_host(monkeypatch):
         "yam_dw05",
         "yam_gr00t",
         "yam_parked_right_14d_30hz",
+        "yam_praxis1_single_arm",
+        "yam_praxis1_recipe_bimanual",
+        "yam_praxis1_swapped_bimanual",
+        "yam_verne_15hz",
         "yam_rho",
         "flux3_ee50",
         "verne_holesaw",

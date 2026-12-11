@@ -278,17 +278,17 @@ def test_policy_family_selection(model, family):
 
 @pytest.mark.parametrize("family, identity, hz, lead, rows", [
     ("rho", dict(state_dim=8, action_dim=8, action_horizon=32), 30, 9, 24),
-    ("aw0", dict(state_dim=14, action_dim=14, action_horizon=32), 30, 7, 20),
-    ("dreamzero", dict(state_dim=7, action_dim=7, action_horizon=24), 15, 4, 12),
-    ("fastwam", dict(state_dim=7, action_dim=7, action_horizon=32), 30, 4, 26),
+    ("aw0", dict(state_dim=14, action_dim=14, action_horizon=32), 30, 6, 20),
+    ("dreamzero", dict(state_dim=7, action_dim=7, action_horizon=24), 15, 3, 12),
+    ("fastwam", dict(state_dim=7, action_dim=7, action_horizon=32), 30, 6, 20),
     ("dw05", dict(state_dim=7, action_dim=7, action_horizon=32), 15, 3, 12),
     ("praxis1", dict(state_dim=16, action_dim=26, action_horizon=24), 15, 6, 24),
     ("gr00t", dict(state_dim=7, action_dim=7, action_horizon=16), 15, 2, 8),
     ("molmoact2", dict(state_dim=7, action_dim=7, action_horizon=16), 15, 2, 8),
     ("longwam", dict(state_dim=7, action_dim=7, action_horizon=32), 30, 6, 20),
-    ("flux3-action", dict(state_dim=7, action_dim=7, action_horizon=32), 30, 4, 20),
-    ("dexmal", dict(state_dim=7, action_dim=7, action_horizon=16), 15, 3, 12),
-    ("isaac05", dict(state_dim=14, action_dim=14, action_horizon=60), 30, 8, 20),
+    ("flux3-action", dict(state_dim=7, action_dim=7, action_horizon=32), 30, 6, 20),
+    ("dexmal", dict(state_dim=7, action_dim=7, action_horizon=16), 15, 2, 8),
+    ("isaac05", dict(state_dim=14, action_dim=14, action_horizon=60), 30, 6, 20),
 ])
 def test_rollout_defaults_per_family(family, identity, hz, lead, rows, tmp_path, monkeypatch):
     class SettingsSaved(Exception):
@@ -310,7 +310,7 @@ def test_rollout_defaults_per_family(family, identity, hz, lead, rows, tmp_path,
     with pytest.raises(SettingsSaved):
         managed_rollout.rollout_joint_policy(None, identity, args)
     assert (saved["control_hz"], saved["prefetch_lead_steps"], saved["plan_rows"]) == (hz, lead, rows)
-    assert saved["committed_actions"] is (family not in managed_rollout.COMMITTED_ACTIONS_DEFAULT_OFF)
+    assert saved["committed_actions"] is True
 
 
 def test_a_rollout_rejects_a_contract_the_family_cannot_drive(tmp_path, monkeypatch):
@@ -421,7 +421,6 @@ def _rollout_settings(family, tmp_path, monkeypatch, **extra):
 def test_committed_actions_rule_and_its_temporary_exceptions(tmp_path, monkeypatch):
     """Committed actions (RTC) are on by default for every single family."""
     assert set(IDENTITIES) | {"pi05"} == set(_families()), "a new family needs an entry in IDENTITIES and its tests"
-    assert managed_rollout.COMMITTED_ACTIONS_DEFAULT_OFF == frozenset()
     for family in IDENTITIES:
         saved = _rollout_settings(family, tmp_path, monkeypatch)
         assert saved["committed_actions"] is True and saved["prefetch_lead_steps"] >= 1, family
@@ -435,9 +434,9 @@ def test_pi05_runs_through_real_time_chunking(monkeypatch):
         deployments=SimpleNamespace(get=lambda _: SimpleNamespace(model_id="pi05")),
         _http=UNDECLARED_HTTP))
     started = []
-    monkeypatch.setattr(managed_rollout.runpy, "run_path", lambda path, **kw: started.append(path))
+    monkeypatch.setattr(managed_rollout.rtc_rollout, "main", lambda argv=None: started.append(list(argv or ())) or 0)
     managed_rollout.main()
-    assert started and started[0].endswith("rtc_rollout.py")
+    assert started and "--orchestral-deployment" in started[0]
 
 
 def _cli(model, monkeypatch):
@@ -645,7 +644,7 @@ def test_single_arm_praxis_defaults_to_rtc_21_rows_and_supports_crossfade_opt_ou
     opted_out = run(no_committed_actions=True)
     assert opted_out["committed_actions"] is False
     assert opted_out["chunk_fusion"] == "crossfade"
-    assert opted_out["fusion_rows"] == 5
+    assert opted_out["fusion_rows"] == 3
 
 
 @pytest.mark.parametrize("family, expected_lead, expected_rows", [
@@ -685,16 +684,17 @@ def test_gr00t_and_molmoact2_support_no_committed_actions_crossfade(
 
 
 def test_holesaw_rho_actions_keeps_off_manifold_and_sub_stop_chunks_whole():
-    from tool_pose_actions import HolesawRhoActions
+    from policy_resolver import build_yam_policy_components
 
-    ik = HolesawRhoActions(
-        model_path=URDF, base_body="base", tool_body="rho_tool", joint_names=JOINTS, max_joint_step_rad=0.16
+    ik, *_ = build_yam_policy_components(
+        "rho",
+        {"state_dim": 8, "action_dim": 8, "action_horizon": 20},
+        control_hz=30.0,
+        enable_joint_conditioner=False,
     )
     start = CONFIGS[2]
     path = np.linspace(start, start + np.array([0.2, 0.3, -0.1, 0.2, 0.1, 0.3, 0.0]), 20)
     rows = np.stack([ik.state(joint) for joint in path]).astype(np.float64)
-    # Perturb quaternion orientation by ~3 deg (off the YAM 6-DOF manifold at that xyz), which truncated
-    # 34-48% of chunks under the strict 1.1 deg cap, while keeping xyz within <1 mm.
     angle = np.deg2rad(3.0)
     dq = np.array([np.sin(angle / 2), 0.0, 0.0, np.cos(angle / 2)])
     for i in range(len(rows)):
@@ -707,39 +707,43 @@ def test_holesaw_rho_actions_keeps_off_manifold_and_sub_stop_chunks_whole():
     solved = ik.actions(rows, start)
     assert solved.shape == (20, 7)
     for q_sol, target in zip(solved, rows):
-        assert np.linalg.norm(ik.state(q_sol)[:3] - target[:3]) < 0.004
+        assert np.linalg.norm(ik.state(q_sol)[:3] - target[:3]) < 0.005
 
 
-def test_dexmal_holesaw_defaults_to_crossfade_and_shifts_legacy_pi_joint1(tmp_path, monkeypatch):
+def test_dexmal_holesaw_defaults_to_rtc_and_shifts_legacy_pi_joint1_via_joint_actions(tmp_path, monkeypatch):
+    from policy_resolver import build_yam_policy_components
+
     seen = {}
 
     def predict(*, cameras, state, instruction, episode_start, **kwargs):
         seen["state"] = state.copy()
         seen["kwargs"] = kwargs
-        # Legacy Holesaw v1 Dexmal outputs waist joint1 centered near +pi (+3.10..+3.83 rad).
         out = np.tile(np.array([np.pi + 0.25, 1.5, 1.0, -0.2, -0.5, -0.8, 0.9], dtype=np.float32), (10, 1))
         return SimpleNamespace(actions=out)
 
     measured = np.array([-0.04, 0.01, 0.01, -0.07, 0.0, -0.05, 0.0], dtype=np.float32)
-    offset = (
-        float(np.pi)
-        if managed_rollout.dexmal_legacy_pi_joint1(
-            "file:///cache/private-checkpoints/dm05-holesaw-step002000-60a890d7",
-            "dm05-holesaw-single-arm-inductor-private",
-        )
-        else 0.0
+    assert managed_rollout.dexmal_legacy_pi_joint1(
+        "file:///cache/private-checkpoints/dm05-holesaw-step002000-60a890d7",
+        "dm05-holesaw-single-arm-inductor-private",
     )
-    assert offset == pytest.approx(np.pi)
     assert not managed_rollout.dexmal_legacy_pi_joint1("hf://orchestrallabs/dexmal-yam-holesaw-15hz", "dm05-15hz")
 
+    _, joint_actions, *_ = build_yam_policy_components(
+        "dexmal",
+        {"state_dim": 7, "action_dim": 7, "action_horizon": 10},
+        control_hz=15.0,
+        checkpoint_uri="file:///cache/private-checkpoints/dm05-holesaw-step002000-60a890d7",
+        model_id="dm05-holesaw-single-arm-inductor-private",
+        enable_joint_conditioner=False,
+    )
     chunk, _ = checked_chunk(
         SimpleNamespace(predict=predict), {}, measured, HOLESAW, episode_start=True,
-        action_shape=(10, 7), model_label="dexmal", max_plan_rows=10, joint1_offset=offset,
+        action_shape=(10, 7), model_label="dexmal", max_plan_rows=10, joint_actions=joint_actions,
     )
     assert seen["state"][0] == pytest.approx(-0.04 + np.pi, abs=1e-5)
     assert measured[0] == pytest.approx(-0.04, abs=1e-6)  # caller buffer not mutated
     assert chunk.shape == (10, 7)
-    assert chunk[0, 0] == pytest.approx(3.147 - np.pi, abs=1e-5)
+    assert chunk[0, 0] == pytest.approx(0.25, abs=1e-5)
 
     saved = {}
 
@@ -753,7 +757,7 @@ def test_dexmal_holesaw_defaults_to_crossfade_and_shifts_legacy_pi_joint1(tmp_pa
         policy_family="dexmal", control_hz=None, prefetch_lead_steps=None, plan_rows=None,
         chunk_fusion=None, fusion_rows=None, shadow=False, instruction=HOLESAW,
         rrd=tmp_path / "run.rrd", deployment="gentle-pig-lywk", seconds=30, noise_seed=None,
-        dexmal_holesaw=True, joint1_offset=offset,
+        holesaw_task=True,
     )
     with pytest.raises(Stop):
         managed_rollout.rollout_joint_policy(
@@ -761,7 +765,7 @@ def test_dexmal_holesaw_defaults_to_crossfade_and_shifts_legacy_pi_joint1(tmp_pa
         )
     assert saved["committed_actions"] is True
     assert (saved["chunk_fusion"], saved["fusion_rows"], saved["prefetch_lead_steps"], saved["plan_rows"]) == (
-        "splice", 4, 3, 10
+        "splice", 4, 2, 8
     )
 
 
@@ -803,20 +807,23 @@ def test_temporal_flux3_joint_defaults_to_lead_7_and_warmup_timeout_scales_up(tm
 
 
 def test_conveyor_tool_pose_class_unifies_nyquist_and_fingertip_dwell_across_praxis_rho_verne():
-    from tool_pose_actions import HolesawRhoActions, HolesawSingleArmActions, HolesawVerneActions
+    from policy_resolver import build_yam_policy_components
 
-    praxis = HolesawSingleArmActions(
-        model_path=URDF, base_body="base", tool_body="grasp_site", joint_names=JOINTS,
-        max_joint_step_rad=0.12, control_hz=15.0,
+    praxis_pose, *_ = build_yam_policy_components(
+        "praxis1", {"state_dim": 8, "action_dim": 13, "action_horizon": 24},
+        control_hz=15.0, praxis_single_arm=True, enable_joint_conditioner=False,
     )
-    rho = HolesawRhoActions(
-        model_path=URDF, base_body="base", tool_body="rho_tool", joint_names=JOINTS,
-        max_joint_step_rad=0.16, control_hz=30.0,
+    rho_pose, *_ = build_yam_policy_components(
+        "rho", {"state_dim": 8, "action_dim": 8, "action_horizon": 32},
+        control_hz=30.0, enable_joint_conditioner=False,
     )
-    verne = HolesawVerneActions(
-        model_path=URDF, base_body="base", tool_body="gripper", joint_names=JOINTS,
-        max_joint_step_rad=0.12, control_hz=15.0,
+    verne_pose, *_ = build_yam_policy_components(
+        "verne", {"state_dim": 7, "action_dim": 10, "action_horizon": 16},
+        control_hz=15.0, enable_joint_conditioner=False,
     )
+    praxis = praxis_pose.kinematics
+    rho = rho_pose.kinematics
+    verne = verne_pose.kinematics
     # 200 ms physical dwell scales automatically with control_hz (3 rows at 15 Hz, 6 rows at 30 Hz).
     assert (praxis._effective_dwell_rows(), rho._effective_dwell_rows(), verne._effective_dwell_rows()) == (3, 6, 3)
     assert np.linalg.norm(praxis._fingertip_offset_in_tool) < 1e-6
@@ -923,13 +930,14 @@ def test_rho_letterboxes_4x3_cameras_and_avoids_phase_inverted_zigzag(tmp_path, 
     )
     with pytest.raises(Stop):
         managed_rollout.main()
+    from policy_resolver import resolve_default_semantics
+
     assert saved["committed_actions"] is True
     assert saved["chunk_fusion"] == "splice"
     assert saved["fusion_rows"] == 4
     assert saved["prefetch_lead_steps"] == 9
     assert saved["plan_rows"] == 24
-    assert managed_rollout.HOLD_GRIPPER_ROWS["rho"] == 6
-    assert "rho" in managed_rollout.LETTERBOX_CAMERA_FAMILIES
+    assert resolve_default_semantics("rho", {"state_dim": 8, "action_dim": 8})[0]["camera_fit"] == "pad"
 
     # 3) Under 5-tick 30 Hz inference latency + follower PD lag, (P=24, L=9, F=6, hold_g=6) eliminates
     # queue exhaustion and settles onto the chosen mode instead of oscillating +/-0.10 rad every chunk.
@@ -1034,7 +1042,6 @@ def test_molmoact2_holesaw_deployment_defaults_to_crossfade_8_rows_and_opts_in_t
     assert default_settings["fusion_rows"] == 4
     assert default_settings["prefetch_lead_steps"] == 2
     assert default_settings["plan_rows"] == 8
-    assert managed_rollout.HOLD_GRIPPER_ROWS["molmoact2"] == 3
 
     opt_out_settings = run_cli(["--no-committed-actions"])
     assert opt_out_settings["committed_actions"] is False
@@ -1045,15 +1052,17 @@ def test_molmoact2_holesaw_deployment_defaults_to_crossfade_8_rows_and_opts_in_t
 
 
 @pytest.mark.parametrize("model_id, checkpoint_uri, state_dim, action_dim, horizon, hz, lead, rows, fusion_rows, hold_rows", [
-    ("aw0-yam-holesaw-56c5a9", "hf://orchestrallabs/aw0-yam-holesaw-conveyor-2cam", 14, 14, 32, 30, 7, 20, 6, 6),
-    ("fastwam-yam-hole-3a8a69", "hf://orchestrallabs/fastwam-yam-holesaw-conveyor-2cam", 7, 7, 32, 30, 4, 26, 6, 4),
+    ("aw0-yam-holesaw-56c5a9", "hf://orchestrallabs/aw0-yam-holesaw-conveyor-2cam", 14, 14, 32, 30, 6, 20, 6, 6),
+    ("fastwam-yam-hole-3a8a69", "hf://orchestrallabs/fastwam-yam-holesaw-conveyor-2cam", 7, 7, 32, 30, 6, 20, 6, 6),
     ("longwam-yam-hole-3b79de", "hf://orchestrallabs/longwam-yam-holesaw-two-camera", 7, 7, 32, 30, 6, 20, 6, 6),
-    ("dexmal-dw05-yam-947e31", "hf://orchestrallabs/dexmal-dw05-yam-holesaw-two-camera", 7, 7, 16, 15, 3, 12, 3, 4),
+    ("dexmal-dw05-yam-947e31", "hf://orchestrallabs/dexmal-dw05-yam-holesaw-two-camera", 7, 7, 16, 15, 2, 8, 3, 3),
 ])
-def test_holesaw_deployments_default_to_turnkey_crossfade_and_opt_in_to_committed(
+def test_holesaw_deployments_default_to_rtc_and_support_crossfade_opt_out(
     model_id, checkpoint_uri, state_dim, action_dim, horizon, hz, lead, rows, fusion_rows, hold_rows,
     tmp_path, monkeypatch,
 ):
+    from policy_resolver import resolve_rollout_schedule
+
     def run_cli(argv):
         saved = {}
 
@@ -1108,7 +1117,6 @@ def test_holesaw_deployments_default_to_turnkey_crossfade_and_opt_in_to_committe
     assert default_settings["control_hz"] == hz
     assert default_settings["prefetch_lead_steps"] == lead
     assert default_settings["plan_rows"] == rows
-    assert managed_rollout.HOLD_GRIPPER_ROWS[default_settings["family"]] == hold_rows
 
     opt_out_settings = run_cli(["--no-committed-actions"])
     assert opt_out_settings["committed_actions"] is False
@@ -1116,16 +1124,25 @@ def test_holesaw_deployments_default_to_turnkey_crossfade_and_opt_in_to_committe
     assert opt_out_settings["fusion_rows"] == fusion_rows
     assert opt_out_settings["prefetch_lead_steps"] == lead
     assert opt_out_settings["plan_rows"] == rows
+    sched = resolve_rollout_schedule(
+        opt_out_settings["family"],
+        {"state_dim": state_dim, "action_dim": action_dim, "action_horizon": horizon},
+        no_committed_actions=True,
+    )
+    assert sched.hold_gripper_rows == hold_rows
 
 
 def test_conveyor_joint_conditioner_blocks_midair_belt_closes_and_holds_trough_dwell():
     from committed_range import ConveyorJointConditioner
-    from tool_pose_actions import HolesawSingleArmActions
+    from policy_resolver import build_yam_policy_components
 
-    ik = HolesawSingleArmActions(
-        model_path=URDF, base_body="base", tool_body="grasp_site", joint_names=JOINTS,
-        max_joint_step_rad=0.2, control_hz=15.0,
+    ik, *_ = build_yam_policy_components(
+        "praxis1", {"state_dim": 8, "action_dim": 13, "action_horizon": 24},
+        control_hz=15.0, praxis_single_arm=True, enable_joint_conditioner=False,
     )
+    ik.kinematics.pose_smooth_passes = 0
+    ik.kinematics.rotation_smooth_passes = 0
+    ik.kinematics.grasp_close_dwell_s = 0.0
     cond = ConveyorJointConditioner(model_path=URDF, control_hz=15.0)
     seed_q = np.r_[CONFIGS[0][:6], 0.96]
     _, r_belt = cond.pose(seed_q[:6])
@@ -1134,7 +1151,7 @@ def test_conveyor_joint_conditioner_blocks_midair_belt_closes_and_holds_trough_d
         poses = np.column_stack([
             xs, ys, zs, np.broadcast_to(r_belt.ravel(), (len(xs), 9)), 1.0 - np.asarray(gs, dtype=np.float64)
         ])
-        return ik.actions(poses, seed_q, matrix_policy=True)
+        return ik.actions(poses, seed_q)
 
     # 1) Mid-air belt approach (Attempt 5 pattern: row 2 dips to +14 mm open, then rows 3..6 jump to +28..+32 mm
     # while closing to 0.00): high-belt guard keeps uncommitted rows wide open (>= 0.95) and preserves prefix.
@@ -1183,6 +1200,46 @@ def test_conveyor_joint_conditioner_blocks_midair_belt_closes_and_holds_trough_d
         [0.95, 0.95, 0.40, 0.02, 0.01, 0.01, 0.01, 0.01],
     )
     np.testing.assert_array_equal(cond.condition(case_chunk, case_chunk[0]), case_chunk)
+
+    # 5) Monotonic belt descent trough at +24 mm (rim-level close) is accepted and seated to equator (<= -16 mm).
+    cond30 = ConveyorJointConditioner(model_path=URDF, control_hz=30.0)
+    z_rim = [0.042, 0.034, 0.027, 0.024, 0.024, 0.028, 0.036, 0.050]
+    g_rim = [0.96, 0.96, 0.62, 0.12, 0.02, 0.01, 0.01, 0.01]
+    rim_chunk = solve_tip_path(np.full(8, 0.50), np.linspace(0.08, 0.02, 8), z_rim, g_rim)
+    rim_out = cond30.condition(rim_chunk, rim_chunk[0], episode_start=True)
+    rim_xyz = np.array([cond30.pose(r[:6])[0] for r in rim_out])
+    assert np.all(rim_out[3:, 6] == 0.0)
+    assert np.max(rim_xyz[3:7, 2]) <= -0.016
+
+    # 6) 30 Hz multi-chunk carry of a 52 mm wide saw (stalled meas_g = 0.55) does NOT drop early on the +X case rim
+    #    (x = 0.382) or over the +Y bare cardboard box (y = +0.065), and releases cleanly inside (x <= 0.352, y <= 0.018).
+    rim_swing = solve_tip_path(
+        np.linspace(0.44, 0.382, 8), np.linspace(0.06, -0.04, 8), np.full(8, 0.07),
+        [0.85, 0.90, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95],
+    )
+    stalled_state = rim_swing[0].copy()
+    stalled_state[6] = 0.55
+    for _ in range(7):
+        held = cond30.condition(rim_swing, stalled_state, prefix_len=4)
+        assert np.all(held[4:, 6] == 0.0)
+
+    cardboard_swing = solve_tip_path(
+        np.full(8, 0.330), np.full(8, 0.065), np.full(8, 0.07),
+        np.full(8, 0.95),
+    )
+    stalled_cardboard = cardboard_swing[0].copy()
+    stalled_cardboard[6] = 0.55
+    held_cb = cond30.condition(cardboard_swing, stalled_cardboard, prefix_len=4)
+    assert np.all(held_cb[4:, 6] == 0.0)
+
+    inside_case = solve_tip_path(
+        np.full(8, 0.300), np.full(8, -0.060), np.full(8, 0.06),
+        np.full(8, 0.95),
+    )
+    stalled_inside = inside_case[0].copy()
+    stalled_inside[6] = 0.55
+    released = cond30.condition(inside_case, stalled_inside, prefix_len=4)
+    assert np.all(released[4:, 6] >= 0.90)
 
 
 

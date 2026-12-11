@@ -1,0 +1,29 @@
+{
+  "control_rate_hz": 15,
+  "frame_stream": true,
+  "tools": {
+    "grasp_site": {
+      "urdf_sha256": "7440298c24f726b6bb9c70ca90297e585619a7f4e952b4e2f63657548a29255a",
+      "base_link": "base",
+      "link": "grasp_site",
+      "xyz": [0.0, 0.0, 0.0],
+      "rpy": [0.0, 0.0, 0.0]
+    }
+  },
+  "state": [
+    {"name": "left_pos", "kind": "tool_position", "width": 3, "group": "left", "tool": "grasp_site", "undriven_value": [0.0657673, 0.37384747, 0.45302705]},
+    {"name": "left_rot", "kind": "tool_rotation", "width": 4, "group": "left", "tool": "grasp_site", "encoding": "quaternion_wxyz", "undriven_value": [-0.13859866, 0.73765181, -0.05479971, -0.65852654]},
+    {"name": "left_grip", "kind": "gripper", "width": 1, "group": "left", "open_value": 0.0, "closed_value": 1.0, "undriven_value": [0.009264]},
+    {"name": "right_pos", "kind": "tool_position", "width": 3, "group": "right", "tool": "grasp_site"},
+    {"name": "right_rot", "kind": "tool_rotation", "width": 4, "group": "right", "tool": "grasp_site", "encoding": "quaternion_wxyz"},
+    {"name": "right_grip", "kind": "gripper", "width": 1, "group": "right", "open_value": 0.0, "closed_value": 1.0}
+  ],
+  "action": [
+    {"name": "left_pos", "kind": "tool_position", "width": 3, "group": "left", "tool": "grasp_site", "reference": "absolute", "undriven_value": [0.0657673, 0.37384747, 0.45302705]},
+    {"name": "left_rot", "kind": "tool_rotation", "width": 9, "group": "left", "tool": "grasp_site", "encoding": "matrix", "reference": "absolute", "undriven_value": [0.12667957, -0.263388, -0.95633626, 0.10169558, -0.9555748, 0.27664923, -0.98671692, -0.13230098, -0.09426641]},
+    {"name": "left_grip", "kind": "gripper", "width": 1, "group": "left", "open_value": 0.0, "closed_value": 1.0, "reference": "absolute", "undriven_value": [0.009264]},
+    {"name": "right_pos", "kind": "tool_position", "width": 3, "group": "right", "tool": "grasp_site", "reference": "absolute"},
+    {"name": "right_rot", "kind": "tool_rotation", "width": 9, "group": "right", "tool": "grasp_site", "encoding": "matrix", "reference": "absolute"},
+    {"name": "right_grip", "kind": "gripper", "width": 1, "group": "right", "open_value": 0.0, "closed_value": 1.0, "reference": "absolute"}
+  ]
+}

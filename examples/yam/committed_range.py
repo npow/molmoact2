@@ -72,16 +72,19 @@ class ConveyorJointConditioner:
     belt_min_x = 0.395
     approach_max_z = 0.120
     early_close_z_floor = 0.020
-    trough_z_ceiling = 0.022
+    descent_trough_z_ceiling = 0.028
+    trough_z_ceiling = 0.028
     equator_z_target = -0.018
     belt_z_floor = -0.032
     belt_min_joint1 = -0.52
     belt_max_joint2 = 2.82
     grasp_close_dwell_s = 0.20
-    case_release_max_x = 0.390
+    case_release_max_x = 0.352
+    case_release_max_y = 0.018
+    case_fastpath_max_x = 0.385
     stalled_jaw_min = 0.13
     stalled_jaw_max = 0.60
-    max_carry_s = 1.80
+    max_carry_s = 3.00
 
     def __init__(
         self,
@@ -164,6 +167,10 @@ class ConveyorJointConditioner:
     def reset(self):
         """Reset episode-scoped carry timer."""
         self._tls.carry_chunks = 0
+        self._tls.carry_ticks = 0
+
+    def _in_case_drop_zone(self, pt):
+        return float(pt[0]) <= self.case_release_max_x and float(pt[1]) <= self.case_release_max_y
 
     def condition(self, chunk, state, *, control_hz=None, prefix_len=0, episode_start=False, project_z=True):
         arr = np.asarray(chunk, dtype=np.float32)
@@ -190,11 +197,15 @@ class ConveyorJointConditioner:
             arr = out
 
         carry_chunks = int(getattr(self._tls, "carry_chunks", 0))
-        upper_g = 0.90 if carry_chunks == 1 else self.stalled_jaw_max
-        if not (self.stalled_jaw_min <= meas_g <= upper_g) or carry_chunks > 6:
-            # Jaws closed on empty air (< 0.13), never started closing (> 0.90), reopened (> 0.60), or hit cap.
+        carry_ticks = int(getattr(self._tls, "carry_ticks", 0))
+        max_carry_ticks = max(12, int(round(self.max_carry_s * hz)))
+        upper_g = 0.92 if carry_chunks == 1 else self.stalled_jaw_max
+        if not (self.stalled_jaw_min <= meas_g <= upper_g) or carry_ticks > max_carry_ticks:
+            # Jaws closed on empty air (< 0.13), never started closing (> 0.92), reopened (> 0.60), or hit cap.
             carry_chunks = 0
+            carry_ticks = 0
             self._tls.carry_chunks = 0
+            self._tls.carry_ticks = 0
 
         # Fast path when parked near home (joint2 < 0.55 rad cannot reach belt or transit corridor).
         if carry_chunks == 0 and float(state[1]) < 0.55 and float(np.max(arr[:, 1])) < 0.55:
@@ -202,14 +213,16 @@ class ConveyorJointConditioner:
 
         data, jacp, jacr, quat, vec = self._scratch()
         meas_pos, _ = self._pose(data, state[:6])
-        if meas_pos[0] <= self.case_release_max_x:
+        if self._in_case_drop_zone(meas_pos):
             carry_chunks = 0
+            carry_ticks = 0
             self._tls.carry_chunks = 0
+            self._tls.carry_ticks = 0
 
         poses = [self._pose(data, row[:6]) for row in arr]
         pos = np.array([p for p, _ in poses])
         rots = [r for _, r in poses]
-        if carry_chunks == 0 and meas_pos[0] < self.case_release_max_x and float(np.max(pos[:, 0])) < self.belt_min_x:
+        if carry_chunks == 0 and meas_pos[0] < self.case_fastpath_max_x and float(np.max(pos[:, 0])) < self.belt_min_x:
             return arr
 
         if out is None:
@@ -244,13 +257,20 @@ class ConveyorJointConditioner:
             and out[0, 6] > 0.50
         ):
             open_val = float(np.clip(max(float(out[0, 6]), 0.95), 0.95, 1.0))
-            grasped_in_prefix = any(
-                pos[r, 0] >= self.belt_min_x and pos[r, 2] <= self.early_close_z_floor and out[r, 6] < 0.50
-                for r in range(min(p_len, len(out)))
-            )
+            def _valid_belt_close_row(r_idx):
+                if pos[r_idx, 0] < self.belt_min_x or out[r_idx, 6] >= 0.50:
+                    return False
+                if pos[r_idx, 2] <= self.early_close_z_floor:
+                    return True
+                return (
+                    pos[r_idx, 2] <= self.descent_trough_z_ceiling
+                    and pos[r_idx, 2] <= float(np.min(pos[: r_idx + 1, 2])) + 0.003
+                )
+
+            grasped_in_prefix = any(_valid_belt_close_row(r) for r in range(min(p_len, len(out))))
             if not grasped_in_prefix:
                 for r in range(p_len, len(out)):
-                    if pos[r, 0] >= self.belt_min_x and pos[r, 2] <= self.early_close_z_floor and out[r, 6] < 0.50:
+                    if _valid_belt_close_row(r):
                         break
                     if pos[r, 0] >= self.belt_min_x and pos[r, 2] > self.early_close_z_floor and out[r, 6] < 0.75:
                         out[r, 6] = max(float(out[r, 6]), open_val)
@@ -284,18 +304,22 @@ class ConveyorJointConditioner:
                     grasp_triggered_row = c0
 
         # 3) Time-bounded force-closure carry guard: hold jaws shut while lifting/swinging a physically
-        #    stalled cylinder (0.13 <= meas_g <= 0.60) until reaching the red-case drop zone (x <= 0.365 m).
+        #    stalled cylinder (0.13 <= meas_g <= 0.60) until reaching the red-case interior (x <= 0.352, y <= 0.018).
         if grasp_triggered_row is not None or carry_chunks > 0:
+            step_ticks = max(1, min(len(out), 8 if p_len == 0 else max(4, len(out) - p_len)))
             if grasp_triggered_row is not None:
                 self._tls.carry_chunks = 1
+                self._tls.carry_ticks = max(1, len(out) - grasp_triggered_row)
                 start_r = max(p_len, grasp_triggered_row)
             else:
                 self._tls.carry_chunks = carry_chunks + 1
+                self._tls.carry_ticks = carry_ticks + step_ticks
                 start_r = p_len
             for r in range(start_r, len(out)):
-                if pos[r, 0] <= self.case_release_max_x:
+                if self._in_case_drop_zone(pos[r]):
                     if out[r, 6] > 0.50:
                         self._tls.carry_chunks = 0
+                        self._tls.carry_ticks = 0
                     break
                 out[r, 6] = min(float(out[r, 6]), 0.0)
         return out

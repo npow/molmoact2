@@ -74,11 +74,12 @@ def frames_for_policy(obs, camera_shapes, camera_bindings=CAMERAS, *, image_fit=
 
 
 def checked_chunk(session, cameras, state, instruction, *, episode_start, action_shape=ACTION_SHAPE,
-                  model_label="GR00T", gripper_tolerance=None, pose_actions=None, matrix_policy=False,
-                  observation_time=None, max_plan_rows=None, history_inputs=None, trace=None, prediction_id=0,
-                  state_padding=None, committed_actions=None, noise_seed=None, timings=None, observation=None,
-                  predict_timeout=None, joint1_offset=0.0, joint_conditioner=None,
-                  camera_shapes=None, image_fit="stretch", committed_gripper_range=None):
+                  model_label="GR00T", gripper_tolerance=None, pose_actions=None, joint_actions=None,
+                  matrix_policy=False, observation_time=None, max_plan_rows=None, history_inputs=None,
+                  trace=None, prediction_id=0, state_padding=None, committed_actions=None, noise_seed=None,
+                  timings=None, observation=None, predict_timeout=None, joint1_offset=0.0,
+                  joint_conditioner=None, camera_shapes=None, image_fit="stretch",
+                  committed_gripper_range=None):
     """Query the worker and return the checked joint chunk and the seconds it took.
 
     ``timings``, when given, is filled with monotonic timestamps of each stage (see
@@ -87,14 +88,17 @@ def checked_chunk(session, cameras, state, instruction, *, episode_start, action
     start = time.monotonic()
     if camera_shapes is not None:
         cameras = frames_for_policy(cameras, camera_shapes, {k: k for k in cameras}, image_fit=image_fit)
-    query_state = pose_actions.state(state, matrix_policy=matrix_policy) if pose_actions else state
-    if joint1_offset and pose_actions is None and query_state is not None:
-        query_state = np.array(query_state, dtype=np.float32, copy=True)
-        query_state[0] += float(joint1_offset)
-    if state_padding is not None:
-        # A bimanual checkpoint driving one arm: the other arm's channels are the constant
-        # the checkpoint was trained with, and only this arm's action columns are used.
-        query_state = np.concatenate([query_state, state_padding]).astype(np.float32)
+    if pose_actions is not None:
+        query_state = pose_actions.state(state, matrix_policy=matrix_policy)
+    elif joint_actions is not None:
+        query_state = joint_actions.state(state)
+    else:
+        query_state = state
+        if joint1_offset and query_state is not None:
+            query_state = np.array(query_state, dtype=np.float32, copy=True)
+            query_state[0] += float(joint1_offset)
+        if state_padding is not None:
+            query_state = np.concatenate([query_state, state_padding]).astype(np.float32)
     sensors = {} if observation_time is None else {"timestamp": np.array([observation_time], dtype=np.float64)}
     if history_inputs is not None:
         sensors.update(history_inputs)
@@ -103,21 +107,24 @@ def checked_chunk(session, cameras, state, instruction, *, episode_start, action
     if committed_actions is not None:
         # Committed rows are in the worker's own action space: the queued joint rows for a joint worker,
         # and the same commands as poses (forward kinematics) for a pose worker.
-        if pose_actions:
+        if pose_actions is not None:
             committed_actions = pose_actions.committed(queued_joints, matrix_policy=matrix_policy)
-        elif joint1_offset:
-            committed_actions = np.array(committed_actions, dtype=np.float32, copy=True)
-            committed_actions[:, 0] += float(joint1_offset)
-        if state_padding is not None:
-            # The inactive half of the model has the same fixed command as its input state.
-            parked = np.broadcast_to(state_padding, (len(committed_actions), len(state_padding)))
-            committed_actions = np.concatenate([committed_actions, parked], axis=1)
-        executed_actions = committed_actions
-        if committed_gripper_range is not None and pose_actions is None:
-            committed_actions = np.array(executed_actions, dtype=np.float32, copy=True)
-            committed_actions[:, 6] = np.clip(committed_actions[:, 6], *committed_gripper_range)
-        elif model_label.lower() == "gr00t":
-            committed_actions = gr00t_conditioning_prefix(executed_actions)
+            executed_actions = committed_actions
+        elif joint_actions is not None:
+            committed_actions, executed_actions = joint_actions.committed(queued_joints, state)
+        else:
+            if joint1_offset:
+                committed_actions = np.array(committed_actions, dtype=np.float32, copy=True)
+                committed_actions[:, 0] += float(joint1_offset)
+            if state_padding is not None:
+                parked = np.broadcast_to(state_padding, (len(committed_actions), len(state_padding)))
+                committed_actions = np.concatenate([committed_actions, parked], axis=1)
+            executed_actions = committed_actions
+            if committed_gripper_range is not None:
+                committed_actions = np.array(executed_actions, dtype=np.float32, copy=True)
+                committed_actions[:, 6] = np.clip(committed_actions[:, 6], *committed_gripper_range)
+            elif model_label.lower() == "gr00t":
+                committed_actions = gr00t_conditioning_prefix(executed_actions)
         sensors["committed_actions"] = committed_actions
     if noise_seed is not None:
         sensors["noise_seed"] = noise_seed
@@ -144,17 +151,20 @@ def checked_chunk(session, cameras, state, instruction, *, episode_start, action
     if committed_actions is not None:
         chunk[:len(committed_actions)] = executed_actions
     chunk = chunk[:max_plan_rows]
-    if state_padding is not None:
-        chunk = chunk[:, :len(state)]
-    if joint1_offset and pose_actions is None:
-        chunk = chunk.copy()
-        chunk[:, 0] -= float(joint1_offset)
-        if joint1_offset > 0:
-            chunk[:, 0] = np.minimum(chunk[:, 0], 3.147 - float(joint1_offset))
-    if committed_actions is not None and pose_actions is None:
-        chunk = smooth_committed_joint_handoff(chunk, len(committed_actions))
+    if joint_actions is not None and pose_actions is None:
+        chunk = joint_actions.actions(chunk, state)
+        if committed_actions is not None:
+            chunk = smooth_committed_joint_handoff(chunk, len(committed_actions))
+    elif pose_actions is None:
+        if state_padding is not None:
+            chunk = chunk[:, :len(state)]
+        if joint1_offset:
+            chunk = chunk.copy()
+            chunk[:, 0] -= float(joint1_offset)
+        if committed_actions is not None:
+            chunk = smooth_committed_joint_handoff(chunk, len(committed_actions))
     ik_seconds = 0.0
-    if pose_actions:
+    if pose_actions is not None:
         from tool_pose_actions import UnreachableToolPose
 
         # The queued joints already select an IK branch. Solve only the new rows,
@@ -171,16 +181,20 @@ def checked_chunk(session, cameras, state, instruction, *, episode_start, action
                     if len(kept) and (hasattr(pose_actions, "first_row_max_step_rad") or hasattr(pose_actions, "kinematics"))
                     else {}
                 )
+                anchor_pose = executed_actions[-1] if len(kept) and committed_actions is not None else None
                 smooth_poses = getattr(pose_actions, "smooth_pose_chunk", None)
                 pose_rows = suffix
+                extra_pose_kw = {}
                 if callable(smooth_poses) and len(suffix) >= 2:
-                    anchor_pose = executed_actions[-1] if len(kept) and committed_actions is not None else None
                     pose_rows = smooth_poses(suffix, anchor_pose=anchor_pose)
+                elif hasattr(pose_actions, "kinematics") and anchor_pose is not None:
+                    extra_pose_kw["anchor_pose"] = anchor_pose
                 solved = pose_actions.actions(
                     pose_rows,
                     kept[-1] if len(kept) else state,
                     matrix_policy=matrix_policy,
                     **from_meas_kw,
+                    **extra_pose_kw,
                 )
                 smooth_joints = getattr(pose_actions, "smooth_trajectory", None)
                 if callable(smooth_joints) and len(solved) >= 2:
@@ -384,8 +398,8 @@ def latency_summary(prediction_samples, command_samples, tick_ms, outcomes):
     return lines
 
 
-def observe(session, frames, joints, instruction, *, pose_actions=None, matrix_policy=False, predict_timeout=None,
-            joint1_offset=0.0, camera_shapes=None, image_fit="stretch"):
+def observe(session, frames, joints, instruction, *, pose_actions=None, joint_actions=None, matrix_policy=False,
+            predict_timeout=None, joint1_offset=0.0, camera_shapes=None, image_fit="stretch"):
     """Stream one observation; camera resizing and pose forward kinematics run here, off the control tick."""
     if camera_shapes is not None:
         frames = frames_for_policy(frames, camera_shapes, {k: k for k in frames}, image_fit=image_fit)
@@ -394,10 +408,15 @@ def observe(session, frames, joints, instruction, *, pose_actions=None, matrix_p
         transport = getattr(session, "_transport", None)
         if isinstance(getattr(transport, "_timeout_s", None), (int, float)):
             transport._timeout_s = float(predict_timeout)
-    state = pose_actions.state(joints, matrix_policy=matrix_policy) if pose_actions else joints
-    if joint1_offset and pose_actions is None:
-        state = np.array(state, dtype=np.float32, copy=True)
-        state[0] += float(joint1_offset)
+    if pose_actions is not None:
+        state = pose_actions.state(joints, matrix_policy=matrix_policy)
+    elif joint_actions is not None:
+        state = joint_actions.state(joints)
+    else:
+        state = joints
+        if joint1_offset:
+            state = np.array(state, dtype=np.float32, copy=True)
+            state[0] += float(joint1_offset)
     session.observe(cameras=frames, state=state, instruction=instruction)
 
 
@@ -428,12 +447,12 @@ def latency_line(label, call_ms, stage_rows, final=False):
 
 def run(env, session, mask, *, seconds, instruction, shadow, lead_steps=8,
         camera_bindings=CAMERAS, history_offsets=(-3, 0), control_hz=CONTROL_HZ,
-        action_shape=ACTION_SHAPE, model_label="GR00T", gripper_tolerance=None, pose_actions=None, matrix_policy=False,
-        timestamp_observations=False, max_plan_rows=None, temporal_history=None, trace=None,
-        state_padding=None, chunk_fusion="splice", fusion_rows=4, committed_actions=False,
-        stream_observations=False, noise_seed=None, max_observed_rows=None, hold_gripper_rows=0,
-        predict_timeout=None, max_prediction_failures=0, command_substeps=1, joint1_offset=0.0,
-        initial_call_ms=None, image_fit="stretch", joint_conditioner=None,
+        action_shape=ACTION_SHAPE, model_label="GR00T", gripper_tolerance=None, pose_actions=None,
+        joint_actions=None, matrix_policy=False, timestamp_observations=False, max_plan_rows=None,
+        temporal_history=None, trace=None, state_padding=None, chunk_fusion="splice", fusion_rows=4,
+        committed_actions=False, stream_observations=False, noise_seed=None, max_observed_rows=None,
+        hold_gripper_rows=0, predict_timeout=None, max_prediction_failures=0, command_substeps=1,
+        joint1_offset=0.0, initial_call_ms=None, image_fit="stretch", joint_conditioner=None,
         gripper_target_kind=None, committed_gripper_range=None):
     if committed_actions and (chunk_fusion != "splice" or lead_steps < 1):
         raise ValueError("Committed actions require splice and at least one prefetch lead step")
@@ -770,6 +789,7 @@ def run(env, session, mask, *, seconds, instruction, shadow, lead_steps=8,
                                           instruction, episode_start=(predictions == 0),
                                           action_shape=action_shape, model_label=model_label,
                                           gripper_tolerance=gripper_tolerance, pose_actions=pose_actions,
+                                          joint_actions=joint_actions,
                                           matrix_policy=matrix_policy, observation_time=observation_time,
                                           max_plan_rows=max_plan_rows, history_inputs=history_inputs,
                                           trace=trace, prediction_id=predictions + 1,
@@ -805,7 +825,7 @@ def run(env, session, mask, *, seconds, instruction, shadow, lead_steps=8,
                     observed_since_prediction += 1
                     observations.append(predictor.submit(
                         observe, session, frames, measured[:7].copy(), instruction,
-                        pose_actions=pose_actions, matrix_policy=matrix_policy,
+                        pose_actions=pose_actions, joint_actions=joint_actions, matrix_policy=matrix_policy,
                         predict_timeout=predict_timeout,
                         joint1_offset=joint1_offset,
                         camera_shapes=camera_shapes if defer_resize else None,
