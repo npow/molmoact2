@@ -1,6 +1,7 @@
 """Robot-side conversion between tool poses and joint targets."""
 import math
 from pathlib import Path
+import threading
 
 import numpy as np
 
@@ -70,6 +71,7 @@ class ToolPoseActions:
         self._jacr = np.zeros((3, self.model.nv))
         self._quat = np.empty(4)
         self._vec = np.empty(3)
+        self._tls = threading.local()
         grasp_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "grasp_site")
         tip_l = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "tip_left")
         tip_r = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "tip_right")
@@ -119,9 +121,19 @@ class ToolPoseActions:
             raise ValueError("Robot state must have six finite joint angles and a normalized gripper")
         return state
 
+    def _scratch_data(self):
+        tls = getattr(self, "_tls", None)
+        if tls is None:
+            self._tls = tls = threading.local()
+        data = getattr(tls, "data", None)
+        if data is None:
+            data = self._mj.MjData(self.model)
+            tls.data = data
+        return data
+
     def state(self, joint_state, *, matrix_policy=False):
         state = self._checked_state(joint_state)
-        position, rotation = self._pose(self._mj.MjData(self.model), state[:6])
+        position, rotation = self._pose(self._scratch_data(), state[:6])
         if matrix_policy:
             quaternion = np.empty(4)
             self._mj.mju_mat2Quat(quaternion, rotation.ravel())
@@ -135,7 +147,7 @@ class ToolPoseActions:
         ``matrix_policy=False`` they are the rows ``actions`` reads: position, the first two rotation-matrix
         rows and the gripper (width 10).
         """
-        data = self._mj.MjData(self.model)
+        data = self._scratch_data()
         rows = []
         for target in joint_targets:
             target = self._checked_state(target)
@@ -488,14 +500,23 @@ class ToolPoseActions:
         out[:, :6] = q.astype(out.dtype)
         return out
 
+    def _can_use_fast_c_ik(self):
+        return (
+            type(self)._pose in (ToolPoseActions._pose, QuatToolPoseActions._pose, HolesawBimanualActions._pose)
+            and type(self)._frame_rotation in (ToolPoseActions._frame_rotation, QuatToolPoseActions._frame_rotation)
+            and type(self)._solve is ToolPoseActions._solve
+            and type(self)._damped_solve is ToolPoseActions._damped_solve
+            and "_solve" not in self.__dict__
+            and "_damped_solve" not in self.__dict__
+        )
+
     def actions(self, rows, joint_state, *, matrix_policy=False, from_measured=True):
         rows = np.asarray(rows, dtype=np.float64)
         width = 13 if matrix_policy else 10
         if rows.ndim != 2 or not len(rows) or rows.shape[1] != width or not np.isfinite(rows).all():
             raise ValueError(f"Tool actions must be finite rows of width {width}")
         joints = self._checked_state(joint_state)[:6]
-        data = self._mj.MjData(self.model)
-        output = np.empty((len(rows), 7), dtype=np.float32)
+        data = self._scratch_data()
         if matrix_policy:
             matrices = rows[:, 3:12].reshape(-1, 3, 3)
             bad = (np.linalg.det(matrices) <= 0) | (np.abs(matrices @ matrices.transpose(0, 2, 1) - np.eye(3)).max((1, 2)) > 0.05)
@@ -513,30 +534,48 @@ class ToolPoseActions:
                         mats = blended
                     rows = rows.copy()
                     rows[:, 3:12] = mats.reshape(len(rows), 9)
-        for i, row in enumerate(rows):
-            gripper = 1.0 - row[-1] if matrix_policy else row[-1]
-            first, second = row[3:6].copy(), row[6:9].copy()
-            norm = math.sqrt(first @ first)
-            if norm < 1e-6 or not 0 <= gripper <= 1:
-                raise ValueError(f"Invalid rotation or gripper in tool action row {i}")
-            first /= norm
-            second -= first * (first @ second)
-            norm = math.sqrt(second @ second)
-            if norm < 1e-6:
-                raise ValueError(f"Degenerate rotation in tool action row {i}")
-            second /= norm
-            third = np.array((first[1] * second[2] - first[2] * second[1],
-                              first[2] * second[0] - first[0] * second[2],
-                              first[0] * second[1] - first[1] * second[0]))
+
+        grippers = 1.0 - rows[:, -1] if matrix_policy else rows[:, -1]
+        first = rows[:, 3:6].copy()
+        second = rows[:, 6:9].copy()
+        norms0 = np.linalg.norm(first, axis=1)
+        bad_first = (norms0 < 1e-6) | (grippers < 0.0) | (grippers > 1.0)
+        if bad_first.any():
+            raise ValueError(f"Invalid rotation or gripper in tool action row {int(np.argmax(bad_first))}")
+        first /= norms0[:, None]
+        second -= first * np.sum(first * second, axis=1, keepdims=True)
+        norms1 = np.linalg.norm(second, axis=1)
+        bad_second = norms1 < 1e-6
+        if bad_second.any():
+            raise ValueError(f"Degenerate rotation in tool action row {int(np.argmax(bad_second))}")
+        second /= norms1[:, None]
+        third = np.cross(first, second)
+        target_mats = np.stack((first, second, third), axis=1)
+
+        if self._can_use_fast_c_ik():
+            from _fast_tool_ik import solve_pose_sequence_fast
+
+            solved_q = solve_pose_sequence_fast(
+                self, data, rows[:, :3], target_mats, joints, from_measured=from_measured
+            )
+            if solved_q is not None:
+                n_kept = len(solved_q)
+                output = np.empty((n_kept, 7), dtype=np.float32)
+                output[:, :6] = solved_q
+                output[:, 6] = grippers[:n_kept]
+                return output
+
+        output = np.empty((len(rows), 7), dtype=np.float32)
+        for i in range(len(rows)):
             try:
-                joints = self._solve(data, row[:3], np.stack((first, second, third)), joints,
+                joints = self._solve(data, rows[i, :3], target_mats[i], joints,
                                      max_step=max(self.max_step, self.first_row_max_step_rad)
                                      if i == 0 and from_measured and self.first_row_max_step_rad else None)
             except UnreachableToolPose as error:
                 if i:
                     return output[:i].copy()
                 raise UnreachableToolPose(f"Tool action row {i}: {error}") from error
-            output[i, :6], output[i, 6] = joints, gripper
+            output[i, :6], output[i, 6] = joints, grippers[i]
         return output
 
 
@@ -578,7 +617,7 @@ class QuatToolPoseActions(ToolPoseActions):
 
     def state(self, joint_state, *, matrix_policy=False):
         state = self._checked_state(joint_state)
-        position, rotation = self._pose(self._mj.MjData(self.model), state[:6])
+        position, rotation = self._pose(self._scratch_data(), state[:6])
         wxyz = np.empty(4)
         self._mj.mju_mat2Quat(wxyz, rotation.ravel())
         if wxyz[0] < 0:
@@ -598,24 +637,50 @@ class QuatToolPoseActions(ToolPoseActions):
         if rows.ndim != 2 or not len(rows) or rows.shape[1] != 8 or not np.isfinite(rows).all():
             raise ValueError("Quaternion tool actions must be finite rows of width 8")
         joints = self._checked_state(joint_state)[:6]
-        data = self._mj.MjData(self.model)
+        data = self._scratch_data()
+        norms = np.linalg.norm(rows[:, 3:7], axis=1)
+        bad_q = np.abs(norms - 1.0) > 0.1
+        if bad_q.any():
+            raise ValueError(f"Invalid quaternion in tool action row {int(np.argmax(bad_q))}")
+        # Convert xyzw unit quaternions to 3x3 rotation matrices (matching mju_quat2Mat).
+        q_unit = rows[:, 3:7] / norms[:, None]
+        qx, qy, qz, qw = q_unit[:, 0], q_unit[:, 1], q_unit[:, 2], q_unit[:, 3]
+        target_mats = np.empty((len(rows), 3, 3), dtype=np.float64)
+        target_mats[:, 0, 0] = 1.0 - 2.0 * (qy * qy + qz * qz)
+        target_mats[:, 0, 1] = 2.0 * (qx * qy - qw * qz)
+        target_mats[:, 0, 2] = 2.0 * (qx * qz + qw * qy)
+        target_mats[:, 1, 0] = 2.0 * (qx * qy + qw * qz)
+        target_mats[:, 1, 1] = 1.0 - 2.0 * (qx * qx + qz * qz)
+        target_mats[:, 1, 2] = 2.0 * (qy * qz - qw * qx)
+        target_mats[:, 2, 0] = 2.0 * (qx * qz - qw * qy)
+        target_mats[:, 2, 1] = 2.0 * (qy * qz + qw * qx)
+        target_mats[:, 2, 2] = 1.0 - 2.0 * (qx * qx + qy * qy)
+        grippers = np.clip(rows[:, 7], 0.0, 1.0)
+
+        if self._can_use_fast_c_ik():
+            from _fast_tool_ik import solve_pose_sequence_fast
+
+            solved_q = solve_pose_sequence_fast(
+                self, data, rows[:, :3], target_mats, joints, from_measured=from_measured
+            )
+            if solved_q is not None:
+                n_kept = len(solved_q)
+                output = np.empty((n_kept, 7), dtype=np.float32)
+                output[:, :6] = solved_q
+                output[:, 6] = grippers[:n_kept]
+                return output
+
         output = np.empty((len(rows), 7), dtype=np.float32)
-        for i, row in enumerate(rows):
-            norm = np.linalg.norm(row[3:7])
-            if abs(norm - 1) > 0.1:
-                raise ValueError(f"Invalid quaternion in tool action row {i}")
-            matrix = np.empty(9)
-            # MuJoCo orders quaternions w, x, y, z.
-            self._mj.mju_quat2Mat(matrix, np.r_[row[6], row[3:6]] / norm)
+        for i in range(len(rows)):
             try:
-                joints = self._solve(data, row[:3], matrix.reshape(3, 3), joints,
+                joints = self._solve(data, rows[i, :3], target_mats[i], joints,
                                      max_step=max(self.max_step, self.first_row_max_step_rad)
                                      if i == 0 and from_measured else None)
             except UnreachableToolPose as error:
                 if i:
                     return output[:i].copy()
                 raise UnreachableToolPose(f"Tool action row {i}: {error}") from error
-            output[i, :6], output[i, 6] = joints, np.clip(row[7], 0.0, 1.0)
+            output[i, :6], output[i, 6] = joints, grippers[i]
         return output
 
 

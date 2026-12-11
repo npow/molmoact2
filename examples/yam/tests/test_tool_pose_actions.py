@@ -278,3 +278,118 @@ class ToolPoseActionsTests(unittest.TestCase):
         self.assertLessEqual(float(np.max(conditioned[8:12, 2])), -0.024)
         # Later lift rows still rise normally.
         self.assertGreater(float(conditioned[-1, 2]), 0.070)
+
+    def test_compiled_c_ik_matches_python_reference_and_closed_loop_mujoco_sim(self):
+        import json
+        import mujoco
+        from _fast_tool_ik import load_fast_ik_lib
+        import holesaw_sim_eval as hse
+        from holesaw_conveyor_controller import HolesawConveyorController, YAM_JOINT_MAX, YAM_JOINT_MIN
+        from managed_rollout import holesaw_declared_poses
+        from tool_pose_actions import HolesawRhoActions
+
+        self.assertIsNotNone(load_fast_ik_lib())
+        urdf = Path(__file__).resolve().parents[1] / "configs" / "yam_holesaw_kinematics.urdf"
+        joints = [f"joint{i}" for i in range(1, 7)]
+
+        # 1) Exact parity on real Praxis-1 24-row robot fixture.
+        sample = np.load(Path(__file__).with_name("fixtures") / "praxis1_single_arm_chunk.npz")
+        rows, start = sample["rows"].astype(np.float64), sample["joints"].astype(np.float64)
+        sa_c = HolesawSingleArmActions(model_path=urdf, base_body="base", tool_body="grasp_site",
+                                       joint_names=joints, max_joint_step_rad=0.12)
+        sa_py = HolesawSingleArmActions(model_path=urdf, base_body="base", tool_body="grasp_site",
+                                        joint_names=joints, max_joint_step_rad=0.12)
+        sa_py._solve = sa_py._solve  # disable C fast path to run Python reference
+        self.assertTrue(sa_c._can_use_fast_c_ik())
+        self.assertFalse(sa_py._can_use_fast_c_ik())
+        np.testing.assert_allclose(
+            sa_c.actions(rows, start, matrix_policy=True),
+            sa_py.actions(rows, start, matrix_policy=True),
+            atol=1e-6,
+        )
+
+        # 2) Exact parity on Rho 8-col quaternion trajectory & Flux EE50 declared poses.
+        rho_c = HolesawRhoActions(model_path=urdf, base_body="base", tool_body="rho_tool",
+                                  joint_names=joints, max_joint_step_rad=0.16, control_hz=30)
+        rho_py = HolesawRhoActions(model_path=urdf, base_body="base", tool_body="rho_tool",
+                                   joint_names=joints, max_joint_step_rad=0.16, control_hz=30)
+        rho_py._solve = rho_py._solve
+        q_seed = np.array([0.05, 1.55, 1.10, -0.45, -0.25, -0.80, 0.90], dtype=np.float32)
+        q_sweep = np.linspace(q_seed, q_seed + np.array([0.12, 0.20, -0.15, 0.10, -0.18, 0.15, -0.80], np.float32), 24)
+        rho_rows = rho_c.committed(q_sweep)
+        np.testing.assert_allclose(rho_c.actions(rho_rows, q_seed), rho_py.actions(rho_rows, q_seed), atol=1e-6)
+
+        sem = json.loads((Path(__file__).resolve().parents[1] / "configs" / "flux3_ee50_semantics.json").read_text())
+        ee50_c = holesaw_declared_poses(sem, dict(state_dim=7, action_dim=10, action_horizon=24))
+        ee50_py = holesaw_declared_poses(sem, dict(state_dim=7, action_dim=10, action_horizon=24))
+        ee50_py.kinematics._solve = ee50_py.kinematics._solve
+        ee50_rows = ee50_c.committed(q_sweep)
+        np.testing.assert_allclose(ee50_c.actions(ee50_rows, q_seed), ee50_py.actions(ee50_rows, q_seed), atol=1e-6)
+
+        # 3) Closed-loop 3D MuJoCo conveyor physics parity (moving belt + contact dynamics).
+        def run_sim_episode(use_c: bool):
+            adapter = HolesawRhoActions(model_path=urdf, base_body="base", tool_body="rho_tool",
+                                        joint_names=joints, max_joint_step_rad=0.16, control_hz=60.0)
+            if not use_c:
+                adapter._solve = adapter._solve
+            model, holesaw_names, distractor_names = hse.build_holesaw_sim_model(belt_speed_mps=0.095)
+            data = mujoco.MjData(model)
+            calib = hse.calibrate_sim_camera(model, data)
+            ctrl = HolesawConveyorController(calib, target_count=1, lead_time_s=0.035, verify_grasp=True)
+            ready = ctrl.ready_joints()
+            arm_qids = [model.jnt_qposadr[model.joint(f"joint{i}").id] for i in range(1, 7)]
+            j7, j8 = model.jnt_qposadr[model.joint("joint7").id], model.jnt_qposadr[model.joint("joint8").id]
+            for k, qid in enumerate(arm_qids):
+                data.qpos[qid] = data.ctrl[k] = float(ready[k])
+            data.qpos[j7] = data.qpos[j8] = data.ctrl[6] = data.ctrl[7] = hse.FINGER_MAX_Q * float(ready[6])
+            data.ctrl[8] = 0.095
+            data.qvel[model.jnt_dofadr[model.joint("belt_slide").id]] = 0.095
+            for bname in holesaw_names + distractor_names:
+                data.qvel[model.jnt_dofadr[model.joint(f"{bname}_free").id] + 1] = -0.095
+            mujoco.mj_forward(model, data)
+            renderer = mujoco.Renderer(model, height=480, width=640)
+            ctrl_steps = max(1, int(round((1.0 / 60.0) / float(model.opt.timestep))))
+            trace = []
+            done_t = None
+            try:
+                for tick in range(int(14.0 * 60)):
+                    t_sim = float(data.time)
+                    q_meas = np.array(
+                        [data.qpos[qid] for qid in arm_qids]
+                        + [float(np.clip(0.5 * (data.qpos[j7] + data.qpos[j8]) / hse.FINGER_MAX_Q, 0.0, 1.0))],
+                        dtype=np.float64,
+                    )
+                    ov_rgb = None
+                    if tick % 2 == 0:
+                        renderer.update_scene(data, camera="overhead_cam")
+                        ov_rgb = renderer.render().copy()
+                    q7_ref, _ = ctrl.step(t_sim, ov_rgb, q_meas)
+                    q7_ref = np.asarray(q7_ref, dtype=np.float32)
+                    q7_ref[:6] = np.clip(q7_ref[:6], adapter.lower + 1e-5, adapter.upper - 1e-5)
+                    q7_ref[6] = float(np.clip(q7_ref[6], 0.0, 1.0))
+                    pose_chunk = np.repeat(adapter.committed(q7_ref[None]), 4, axis=0)
+                    q7_cmd = adapter.actions(pose_chunk, q_meas.astype(np.float32))[0]
+                    q6_safe = np.clip(q_meas[:6] + np.clip(q7_cmd[:6] - q_meas[:6], -0.14, 0.14), YAM_JOINT_MIN, YAM_JOINT_MAX)
+                    g_safe = float(np.clip(q7_cmd[6], 0.0, 1.0))
+                    trace.append(np.r_[q6_safe, g_safe])
+                    for k in range(6):
+                        data.ctrl[k] = float(q6_safe[k])
+                    data.ctrl[6] = data.ctrl[7] = hse.FINGER_MAX_Q * g_safe
+                    data.ctrl[8] = 0.095
+                    for _ in range(ctrl_steps):
+                        mujoco.mj_step(model, data)
+                    if ctrl.phase == "DONE":
+                        if done_t is None:
+                            done_t = t_sim
+                        elif t_sim - done_t >= 1.2:
+                            break
+            finally:
+                renderer.close()
+            in_case = sum(hse._is_inside_red_case(data.xpos[model.body(n).id]) for n in holesaw_names)
+            return in_case, np.asarray(trace)
+
+        c_in_case, c_trace = run_sim_episode(True)
+        py_in_case, py_trace = run_sim_episode(False)
+        self.assertGreaterEqual(c_in_case, 1)
+        self.assertEqual(c_in_case, py_in_case)
+        np.testing.assert_allclose(c_trace, py_trace, atol=1e-6)
