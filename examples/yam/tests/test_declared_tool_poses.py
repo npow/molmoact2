@@ -164,6 +164,10 @@ def test_the_bridge_maps_declared_cameras_by_name_or_from_the_rig_and_takes_the_
     host = OrchestralSessionHost(deployment_id="m", policy_adapter=DECLARED_ADAPTER)
     host._configure(named)
     assert host.identity["camera_mapping"] == {"left": "images.left", "top": "images.middle", "right": "images.right"}
+    assert host.identity["camera_inputs"] == {
+        role: {"height": 360, "width": 640, "layout": "HWC"} for role in ("left", "top", "right")
+    }
+    assert host.prepare_camera("top", np.zeros((480, 640, 3), dtype=np.uint8)).shape == (360, 640, 3)
     spec = IOSpec(cameras={name: (360, 640) for name in ("images.wrist", "images.left", "images.right")},
                   state_dim=7, action_shape=(32, 10))
     cameras = {"images.wrist": "left", "images.left": "top", "images.right": "right"}

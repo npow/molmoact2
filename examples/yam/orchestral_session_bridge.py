@@ -736,7 +736,12 @@ class OrchestralSessionHost:
                     f"from {sorted(roles)}; got {self.camera_map}")
             self._camera_names = {role: name for name, role in self.camera_map.items()}
             horizon, width = spec.action_shape
-            self.identity.update(camera_mapping=self._camera_names, state_dim=spec.state_dim, action_dim=width,
+            camera_inputs = {
+                role: {"height": int(spec.cameras[name][0]), "width": int(spec.cameras[name][1]), "layout": "HWC"}
+                for role, name in self._camera_names.items()
+            }
+            self.identity.update(camera_inputs=camera_inputs, camera_mapping=self._camera_names,
+                                 state_dim=spec.state_dim, action_dim=width,
                                  action_horizon=horizon, policy_adapter=self.policy_adapter)
             return
         geometry = _checkpoint_geometry(
