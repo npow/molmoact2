@@ -26,7 +26,7 @@ YAM_JOINTS = [f"joint{i}" for i in range(1, 7)]
 ISAAC_PARKED_RIGHT_ARM = np.array([0, 0, 0, 0, 0, 0, 1], dtype=np.float32)
 ISAAC_BIMANUAL_CONTROL_HZ = 30
 PRAXIS_COLD_START_ROWS = 21
-PRAXIS_MAX_OBSERVED_ROWS = 19
+PRAXIS_MAX_OBSERVED_ROWS = 24
 
 #: Physical mount translation of the working YAM arm in the swapped-slot bimanual Praxis Holesaw rig.
 HOLESAW_SWAPPED_BIMANUAL_MOUNT = (0.29985, -0.30516, 0.30165)
